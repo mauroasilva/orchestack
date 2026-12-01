@@ -649,3 +649,170 @@ def test_post_pr_comment_truncation_and_merge_pr(tmp_path: Path) -> None:
         "--rebase",
         "--yes",
     ]
+
+
+def test_gitlab_forge_daemon_helpers_checks_failed_run_and_mark_green(tmp_path: Path) -> None:
+    raw_mrs = [
+        {
+            "iid": 14,
+            "title": "feat(0001): initial api",
+            "state": "opened",
+            "source_branch": "orchestack/0001-initial-api",
+            "target_branch": "main",
+            "web_url": "https://gitlab.com/virginmediaO2/dept/blueteamharness/app/-/merge_requests/14",
+        }
+    ]
+    recorded_cmds: list[list[str]] = []
+
+    def mock_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(cmd)
+        if cmd[:3] == ["glab", "mr", "list"]:
+            return _proc(0, stdout=json.dumps(raw_mrs))
+        if cmd[:2] == ["glab", "api"]:
+            endpoint = cmd[2]
+            if endpoint.endswith("/merge_requests/14/pipelines"):
+                return _proc(
+                    0,
+                    stdout=json.dumps(
+                        [{"id": 700, "status": "failed", "web_url": "https://gl/p/700"}]
+                    ),
+                )
+            if "pipelines?ref=" in endpoint:
+                return _proc(
+                    0,
+                    stdout=json.dumps(
+                        [
+                            {
+                                "id": 700,
+                                "status": "failed",
+                                "sha": "abc1234",
+                                "web_url": "https://gl/p/700",
+                            }
+                        ]
+                    ),
+                )
+            if endpoint.endswith("/pipelines/700/jobs"):
+                return _proc(
+                    0,
+                    stdout=json.dumps(
+                        [
+                            {
+                                "id": 801,
+                                "name": "ruff",
+                                "status": "success",
+                                "web_url": "https://gl/j/801",
+                            },
+                            {
+                                "id": 802,
+                                "name": "pytest",
+                                "status": "failed",
+                                "failure_reason": "script_failure",
+                                "web_url": "https://gl/j/802",
+                            },
+                        ]
+                    ),
+                )
+            if endpoint.endswith("/jobs/802/trace"):
+                return _proc(0, stdout="FAILED tests/test_api.py::test_health\n")
+            if endpoint.endswith("/merge_requests/14"):
+                return _proc(
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "iid": 14,
+                            "description": "### Definition of Done\n- [ ] CI is green on the PR\n",
+                        }
+                    ),
+                )
+        if cmd[:3] == ["glab", "mr", "update"]:
+            return _proc(0)
+        return _proc(1)
+
+    project = "virginmediaO2/departments/dept-gcosec/dept-products/blueteamharness/app"
+    forge = GitLabForge(repo_root=tmp_path, project_path=project, run_cmd_fn=mock_run)
+
+    open_raw = forge.list_open_prs_raw(non_blocking=True)
+    assert len(open_raw) == 1
+    assert open_raw[0]["number"] == 14
+    assert open_raw[0]["headRefName"] == "orchestack/0001-initial-api"
+    assert open_raw[0]["baseRefName"] == "main"
+
+    checks = forge.get_pr_checks(14)
+    assert [c["bucket"] for c in checks] == ["pass", "fail"]
+    assert checks[1]["name"] == "pytest"
+
+    failed_run = forge.fetch_latest_failed_ci_run("orchestack/0001-initial-api")
+    assert failed_run is not None
+    assert failed_run["databaseId"] == 700
+    assert failed_run["headSha"] == "abc1234"
+    assert failed_run["billing_or_quota_failure"] is False
+    assert "FAILED tests/test_api.py::test_health" in failed_run["failed_logs"]
+
+    assert forge.mark_pr_ci_green(14) is True
+    update_calls = [c for c in recorded_cmds if c[:3] == ["glab", "mr", "update"]]
+    assert len(update_calls) == 1
+    assert "- [x] CI is green on the PR" in update_calls[0][5]
+
+
+def test_daemon_runner_gitlab_forge_routing_and_empty_remote_init(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+    import sys
+
+    scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    daemon_mod: Any = importlib.import_module("daemon_runner")
+
+    remote = (
+        "git@gitlab.com:virginmediaO2/departments/dept-gcosec/dept-products/blueteamharness/app.git"
+    )
+    subprocess.run(["git", "init", "-b", "main"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", remote],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+    )
+
+    cfg = RepoConfig(repo_root=tmp_path, forge_type="auto")
+    monkeypatch.setattr(daemon_mod, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(daemon_mod, "ACTIVE_CONFIG", cfg)
+
+    assert daemon_mod._is_gitlab_runtime("glab") is True
+    active_forge = daemon_mod._make_active_forge("glab")
+    assert isinstance(active_forge, GitLabForge)
+    assert (
+        active_forge.get_repo_slug()
+        == "virginmediaO2/departments/dept-gcosec/dept-products/blueteamharness/app"
+    )
+
+    dispatched: list[list[str]] = []
+
+    def fake_run_cmd(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        dispatched.append(cmd)
+        if cmd[:3] == ["git", "fetch", "origin"]:
+            return _proc(128, stderr="fatal: couldn't find remote ref main\n", args=cmd)
+        if cmd[:3] == ["git", "rev-parse", "--verify"]:
+            return _proc(128, stderr="fatal: Needed a single revision\n", args=cmd)
+        return _proc(0, args=cmd)
+
+    monkeypatch.setattr(daemon_mod, "run_cmd", fake_run_cmd)
+    monkeypatch.setattr(daemon_mod, "check_network_connectivity", lambda: True)
+
+    daemon_mod._update_pr_description_cmd("glab", 7, "Updated MR description")
+    assert dispatched[0] == [
+        "glab",
+        "mr",
+        "update",
+        "7",
+        "--description",
+        "Updated MR description",
+        "--yes",
+    ]
+
+    dispatched.clear()
+    daemon_mod.update_main("main")
+    assert any(c[:3] == ["git", "push", "-u"] for c in dispatched)

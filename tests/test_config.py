@@ -487,3 +487,25 @@ def test_main_cli_flags_configure_runtime(tmp_path: Path) -> None:
     assert daemon_runner.ACTIVE_CONFIG is not None
     assert daemon_runner.ACTIVE_CONFIG.forge_type == "gitlab"
     assert daemon_runner.ACTIVE_CONFIG.agent_type == "claude"
+
+
+def test_load_repo_config_agent_model_precedence(tmp_path: Path) -> None:
+    (tmp_path / ".orchestack.toml").write_text(
+        '[agent]\nbackend = "agy"\nmodel = "gemini-4-carbon-high"\n',
+        encoding="utf-8",
+    )
+    cfg_toml = load_repo_config(repo_root=tmp_path, env={})
+    assert cfg_toml.agent_model == "gemini-4-carbon-high"
+
+    cfg_env = load_repo_config(
+        repo_root=tmp_path,
+        env={"ORCHESTACK_MODEL": "gemini-4-neon-high"},
+    )
+    assert cfg_env.agent_model == "gemini-4-neon-high"
+
+    cfg_override = load_repo_config(
+        repo_root=tmp_path,
+        agent_model="gemini-4-carbon-medium",
+        env={"ORCHESTACK_MODEL": "gemini-4-neon-high"},
+    )
+    assert cfg_override.agent_model == "gemini-4-carbon-medium"

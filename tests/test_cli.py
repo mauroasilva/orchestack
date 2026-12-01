@@ -77,6 +77,7 @@ def test_cli_init_scaffolds_project_and_updates_gitignore(tmp_path: Path) -> Non
 
     gitignore_text = (repo / ".gitignore").read_text(encoding="utf-8")
     assert ".daemon/" in gitignore_text
+    assert "logs/" in gitignore_text
     assert "docs/PR_DESCRIPTION.md" in gitignore_text
 
 

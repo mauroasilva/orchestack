@@ -16,6 +16,7 @@ from typing import Any
 
 from orchestack.forge.base import CICheckResult, PullRequestInfo, ReviewItem
 from orchestack.forge.github import (
+    _DOD_CI_CHECKBOX_RE,
     CI_BILLING_OR_QUOTA_PATTERNS,
     DEFAULT_DAEMON_TAG,
     MAX_FAILED_LOG_CHARS,
@@ -282,6 +283,20 @@ class GitLabForge:
             mergeable=mergeable,
         )
 
+    @staticmethod
+    def _normalize_raw_mr_dict(item: dict[str, Any]) -> dict[str, Any]:
+        """Return a copy of a raw GitLab MR dict with daemon-compatible keys populated."""
+        normalized = dict(item)
+        if "number" not in normalized and normalized.get("iid") is not None:
+            normalized["number"] = int(normalized["iid"])
+        if "headRefName" not in normalized and normalized.get("source_branch"):
+            normalized["headRefName"] = str(normalized["source_branch"])
+        if "baseRefName" not in normalized and normalized.get("target_branch"):
+            normalized["baseRefName"] = str(normalized["target_branch"])
+        if "url" not in normalized and normalized.get("web_url"):
+            normalized["url"] = str(normalized["web_url"])
+        return normalized
+
     def list_open_prs_raw(self, non_blocking: bool = False) -> list[dict[str, Any]]:
         """Return raw open merge request dicts from `glab mr list` or `glab api`."""
         while True:
@@ -301,7 +316,7 @@ class GitLabForge:
                     )
                     if api_res.returncode == 0 and api_res.stdout and api_res.stdout.strip():
                         data: list[dict[str, Any]] = json.loads(api_res.stdout)
-                        return data
+                        return [self._normalize_raw_mr_dict(d) for d in data if isinstance(d, dict)]
 
                     err_text = (res.stderr or api_res.stderr or "").lower()
                     network_down = (
@@ -323,7 +338,7 @@ class GitLabForge:
                 if not res.stdout or not res.stdout.strip():
                     return []
                 parsed: list[dict[str, Any]] = json.loads(res.stdout)
-                return parsed
+                return [self._normalize_raw_mr_dict(d) for d in parsed if isinstance(d, dict)]
             except Exception as e:
                 logger.warning("Error checking open MRs: %s", e)
                 return []
@@ -373,19 +388,11 @@ class GitLabForge:
                     for mr in mrs:
                         norm_state = normalize_gitlab_mr_state(str(mr.get("state") or ""))
                         if norm_state in ("OPEN", "MERGED"):
-                            normalized = dict(mr)
+                            normalized = self._normalize_raw_mr_dict(mr)
                             normalized["state"] = norm_state
-                            if "number" not in normalized and "iid" in normalized:
-                                normalized["number"] = int(normalized["iid"])
-                            if "url" not in normalized and "web_url" in normalized:
-                                normalized["url"] = normalized["web_url"]
                             return normalized
-                    first = dict(mrs[0])
+                    first = self._normalize_raw_mr_dict(mrs[0])
                     first["state"] = normalize_gitlab_mr_state(str(first.get("state") or ""))
-                    if "number" not in first and "iid" in first:
-                        first["number"] = int(first["iid"])
-                    if "url" not in first and "web_url" in first:
-                        first["url"] = first["web_url"]
                     return first
         except Exception as e:
             logger.debug("Error checking MR status for branch %s: %s", branch, e)
@@ -648,6 +655,161 @@ class GitLabForge:
         """Return `(status, details)` for CI pipelines on `pr_number`."""
         result = self.get_ci_check_result(pr_number)
         return (result.status, result.details)
+
+    def get_pr_checks(self, pr_number: int | str) -> list[dict[str, Any]]:
+        """Fetch normalized GitLab CI job/pipeline checks (`bucket`, `name`, `state`, `url`)."""
+        pipelines = self.get_mr_pipelines(pr_number)
+        if not pipelines:
+            return []
+
+        latest = pipelines[0]
+        pipeline_id = latest.get("id")
+        jobs = self.get_pipeline_jobs(pipeline_id) if pipeline_id is not None else []
+        if jobs:
+            checks: list[dict[str, Any]] = []
+            for job in jobs:
+                if not isinstance(job, dict):
+                    continue
+                status_raw = str(job.get("status") or "")
+                checks.append(
+                    {
+                        "bucket": classify_gitlab_ci_status(status_raw),
+                        "name": str(job.get("name") or f"job-{job.get('id') or 'unknown'}"),
+                        "state": status_raw,
+                        "workflow": "GitLab CI",
+                        "id": job.get("id"),
+                        "failure_reason": job.get("failure_reason"),
+                        "url": str(job.get("web_url") or job.get("url") or ""),
+                    }
+                )
+            return checks
+
+        pipeline_status = str(latest.get("status") or "")
+        return [
+            {
+                "bucket": classify_gitlab_ci_status(pipeline_status),
+                "name": f"pipeline-{pipeline_id or 'latest'}",
+                "state": pipeline_status,
+                "workflow": "GitLab CI",
+                "id": pipeline_id,
+                "url": str(latest.get("web_url") or latest.get("url") or ""),
+            }
+        ]
+
+    def fetch_latest_failed_ci_run(self, branch_name: str) -> dict[str, Any] | None:
+        """Return failed GitLab CI pipeline details and job trace logs for `branch_name`."""
+        encoded_branch = urllib.parse.quote(branch_name, safe="")
+        res = self._run_cmd(
+            [
+                self.glab_bin,
+                "api",
+                f"projects/{self.encoded_project_path}/pipelines?ref={encoded_branch}&per_page=1",
+            ],
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout or not res.stdout.strip():
+            return None
+        try:
+            pipelines = json.loads(res.stdout)
+            if not isinstance(pipelines, list) or not pipelines:
+                return None
+            latest = pipelines[0]
+            if not isinstance(latest, dict):
+                return None
+            status_raw = str(latest.get("status") or "")
+            if classify_gitlab_ci_status(status_raw) != "fail":
+                return None
+
+            pipeline_id = latest.get("id")
+            jobs = self.get_pipeline_jobs(pipeline_id) if pipeline_id is not None else []
+            failed_traces: list[str] = []
+            quota_failure = is_gitlab_ci_quota_failure(latest)
+
+            for job in jobs:
+                if not isinstance(job, dict) or self._classify_check(job) != "fail":
+                    continue
+                if is_gitlab_ci_quota_failure(job):
+                    quota_failure = True
+                jid = job.get("id")
+                jname = str(job.get("name") or jid or "job")
+                if jid is not None:
+                    trace = self.get_job_trace(jid)
+                    if is_gitlab_ci_quota_failure(trace):
+                        quota_failure = True
+                    if trace.strip():
+                        failed_traces.append(f"=== Job: {jname} (#{jid}) ===\n{trace.strip()}")
+
+            combined_logs = "\n\n".join(failed_traces)
+            if len(combined_logs) > MAX_FAILED_LOG_CHARS:
+                combined_logs = (
+                    "... [truncated output] ...\n" + combined_logs[-MAX_FAILED_LOG_CHARS:]
+                )
+
+            return {
+                "databaseId": pipeline_id,
+                "status": "completed",
+                "conclusion": "failure",
+                "headSha": str(latest.get("sha") or ""),
+                "workflowName": "GitLab CI",
+                "url": str(latest.get("web_url") or latest.get("url") or ""),
+                "failed_logs": combined_logs,
+                "billing_or_quota_failure": quota_failure,
+            }
+        except Exception as e:
+            logger.warning("Error fetching GitLab CI pipeline details for '%s': %s", branch_name, e)
+            return None
+
+    def update_pr_description(self, pr_number: int | str, body: str) -> bool:
+        """Update merge request `pr_number` description via `glab mr update`."""
+        res = self._run_cmd(
+            [
+                self.glab_bin,
+                "mr",
+                "update",
+                str(pr_number),
+                "--description",
+                body,
+                "--yes",
+            ],
+            check=False,
+        )
+        return res.returncode == 0
+
+    def mark_pr_ci_green(self, pr_number: int) -> bool:
+        """Inspect MR description and mark the CI checkbox in Definition of Done as `[x]`."""
+        res = self._run_cmd(
+            [
+                self.glab_bin,
+                "api",
+                f"projects/{self.encoded_project_path}/merge_requests/{pr_number}",
+            ],
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout or not res.stdout.strip():
+            return False
+        try:
+            data = json.loads(res.stdout)
+            body = str(data.get("description") or "")
+        except Exception as e:
+            logger.warning("Could not parse MR !%s JSON: %s", pr_number, e)
+            return False
+
+        if not body or not _DOD_CI_CHECKBOX_RE.search(body):
+            return False
+
+        updated_body = _DOD_CI_CHECKBOX_RE.sub(r"\1[x]\2", body)
+        if updated_body == body:
+            return False
+
+        logger.info("Marking CI as green in Definition of Done for MR !%s...", pr_number)
+        if self.update_pr_description(pr_number, updated_body):
+            logger.info(
+                "Updated Definition of Done in MR !%s: marked CI check as passed [x].",
+                pr_number,
+            )
+            return True
+        logger.warning("Failed to update MR !%s description.", pr_number)
+        return False
 
     def fetch_unprocessed_reviews(
         self,

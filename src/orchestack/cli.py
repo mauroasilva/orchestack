@@ -185,8 +185,9 @@ def run_daemon(
         argv.extend(["--max-poll-interval", str(max_poll_interval)])
     if max_auto_heal_attempts is not None:
         argv.extend(["--max-auto-heal-attempts", str(max_auto_heal_attempts)])
-    if model is not None:
-        argv.extend(["--model", model])
+    effective_model = model if model is not None else (cfg.agent_model or None)
+    if effective_model is not None:
+        argv.extend(["--model", effective_model])
     if effort is not None:
         argv.extend(["--effort", effort])
     if once:
@@ -273,6 +274,8 @@ def init_repository(
         additions: list[str] = []
         if ".daemon/" not in lines and ".daemon" not in lines:
             additions.append(".daemon/")
+        if "logs/" not in lines and "logs" not in lines:
+            additions.append("logs/")
         if "docs/PR_DESCRIPTION.md" not in lines:
             additions.append("docs/PR_DESCRIPTION.md")
 

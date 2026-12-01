@@ -136,6 +136,8 @@ def _flatten_toml_config(raw: Mapping[str, Any]) -> dict[str, Any]:
         and isinstance(merged["agent_backend"], str)
     ):
         merged["agent_type"] = merged.pop("agent_backend")
+    if "model" in merged and "agent_model" not in merged and isinstance(merged["model"], str):
+        merged["agent_model"] = merged.pop("model")
 
     return merged
 
@@ -158,6 +160,7 @@ class RepoConfig:
     forge_host: str = ""
     forge_project: str = ""
     agent_backend: str = ""
+    agent_model: str = ""
 
     def __post_init__(self) -> None:
         self.repo_root = Path(self.repo_root).resolve()
@@ -235,6 +238,7 @@ def load_repo_config(
     forge_project: str | None = None,
     agent_type: str | None = None,
     agent_backend: str | None = None,
+    agent_model: str | None = None,
     require_learnings: bool | None = None,
     require_pr_description: bool | None = None,
     auto_whitelist_collaborators: bool | None = None,
@@ -327,6 +331,15 @@ def load_repo_config(
         or "gemini"
     )
 
+    final_agent_model = (
+        agent_model
+        if agent_model is not None
+        else environ.get("ORCHESTACK_MODEL")
+        or environ.get("ORCHESTACK_AGENT_MODEL")
+        or (str(toml_data["agent_model"]) if "agent_model" in toml_data else None)
+        or ""
+    )
+
     if require_learnings is not None:
         final_require_learnings = require_learnings
     elif "ORCHESTACK_REQUIRE_LEARNINGS" in environ:
@@ -384,6 +397,7 @@ def load_repo_config(
         forge_project=final_forge_project,
         agent_type=final_agent_type,
         agent_backend=final_agent_type,
+        agent_model=final_agent_model,
         require_learnings=final_require_learnings,
         require_pr_description=final_require_pr_description,
         auto_whitelist_collaborators=final_auto_whitelist,

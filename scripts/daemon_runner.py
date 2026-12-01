@@ -106,6 +106,7 @@ from orchestack.bootstrap import (  # noqa: E402
     scaffold_phase_0000_prompt,
 )
 from orchestack.config import RepoConfig, load_repo_config  # noqa: E402
+from orchestack.forge.detect import parse_git_remote  # noqa: E402
 from orchestack.forge.github import (  # noqa: E402
     CI_BILLING_OR_QUOTA_PATTERNS as _FORGE_CI_BILLING_OR_QUOTA_PATTERNS,
 )
@@ -115,6 +116,10 @@ from orchestack.forge.github import (  # noqa: E402
 )
 from orchestack.forge.github import (  # noqa: E402
     is_ci_billing_or_quota_failure as _forge_is_ci_billing_or_quota_failure,
+)
+from orchestack.forge.gitlab import (  # noqa: E402
+    GitLabForge,
+    is_gitlab_ci_quota_failure,
 )
 from orchestack.telemetry.reporter import (  # noqa: E402
     update_implementation_stats,
@@ -163,7 +168,11 @@ BENIGN_IGNORED_PATTERNS = (
     ".ruff_cache",
     "docs/PR_DESCRIPTION.md",
     "PR_DESCRIPTION.md",
+    "docs/MR_DESCRIPTION.md",
+    "MR_DESCRIPTION.md",
 )
+
+_LAST_RECONCILE_OPENED_PR = False
 
 CLI_DIR = Path.home() / ".gemini" / "antigravity-cli"
 
@@ -295,7 +304,9 @@ def find_binary(name: str, extra_paths: list[Path] | None = None) -> str | None:
 
 
 def get_gh_bin() -> str:
-    """Locate the GitHub CLI executable."""
+    """Locate the active forge CLI executable (`glab` for GitLab, `gh` for GitHub)."""
+    if _is_gitlab_runtime():
+        return get_glab_bin()
     extra = [
         Path("/opt/homebrew/bin"),
         Path("/usr/local/bin"),
@@ -306,6 +317,20 @@ def get_gh_bin() -> str:
         logger.error("GitHub CLI ('gh') not found. Please install it with: brew install gh")
         sys.exit(1)
     return gh
+
+
+def get_glab_bin() -> str:
+    """Locate the GitLab CLI executable."""
+    extra = [
+        Path("/opt/homebrew/bin"),
+        Path("/usr/local/bin"),
+        Path.home() / "bin",
+    ]
+    glab = find_binary("glab", extra)
+    if not glab:
+        logger.error("GitLab CLI ('glab') not found. Please install it with: brew install glab")
+        sys.exit(1)
+    return glab
 
 
 def get_agy_bin() -> str:
@@ -608,7 +633,14 @@ def prompt_user_permission_action(
         print("  [5] Deny and abort (keep branch for inspection)")
 
         while True:
-            choice = input("\nSelect an option [1-5]: ").strip()
+            try:
+                choice = input("\nSelect an option [1-5]: ").strip()
+            except EOFError:
+                default_msg = (
+                    "Do not fetch external URLs. Rely only on existing packages and standard "
+                    "library."
+                )
+                return "redirect", default_msg
             if choice == "1":
                 rule = rule_specific if target else input("Enter URL rule: ").strip()
                 if rule and not rule.startswith("read_url("):
@@ -664,7 +696,13 @@ def prompt_user_permission_action(
         print("  [5] Deny and abort (keep branch for inspection)")
 
         while True:
-            choice = input("\nSelect an option [1-5]: ").strip()
+            try:
+                choice = input("\nSelect an option [1-5]: ").strip()
+            except EOFError:
+                default_msg = (
+                    "Do not write files outside repository root. Confine operations to workspace."
+                )
+                return "redirect", default_msg
             if choice == "1":
                 add_allowed_rules(rules_project)
                 return "allow", f"write_file({REPO_ROOT})"
@@ -709,7 +747,14 @@ def prompt_user_permission_action(
         print("  [5] Deny and abort (keep branch for inspection)")
 
         while True:
-            choice = input("\nSelect an option [1-5]: ").strip()
+            try:
+                choice = input("\nSelect an option [1-5]: ").strip()
+            except EOFError:
+                default_msg = (
+                    "Do not run unsandboxed host commands. Implement using only standard "
+                    "sandbox tools."
+                )
+                return "redirect", default_msg
             if choice == "1":
                 add_allowed_rules(rules_exact)
                 return "allow", rules_exact[0]
@@ -759,7 +804,15 @@ def prompt_user_permission_action(
         print("  [5] Deny and abort (keep branch for inspection)")
 
         while True:
-            choice = input("\nSelect an option [1-5]: ").strip()
+            try:
+                choice = input("\nSelect an option [1-5]: ").strip()
+            except EOFError:
+                default_msg = (
+                    f"Do not execute '{cmd_str}'. Use an alternative approach or sandbox commands."
+                    if cmd_str
+                    else "Do not run requested command. Use standard sandbox commands or libraries."
+                )
+                return "redirect", default_msg
             if choice == "1":
                 if rule_exact:
                     add_allowed_rules(rule_exact)
@@ -1024,27 +1077,121 @@ def _make_github_forge(gh_bin: str = "gh") -> GitHubForge:
     )
 
 
+def _resolve_runtime_forge_provider(
+    cli_bin: str | None = None,
+) -> tuple[str, str | None, str | None]:
+    """Resolve active forge provider (`'github'` or `'gitlab'`), host, and project path."""
+    bin_name = Path(cli_bin).name.lower() if cli_bin else ""
+    if ACTIVE_CONFIG is None:
+        if bin_name == "glab":
+            return ("gitlab", None, None)
+        return ("github", None, None)
+
+    raw_provider = (
+        ACTIVE_CONFIG.forge_provider
+        if ACTIVE_CONFIG.forge_provider and ACTIVE_CONFIG.forge_provider != "auto"
+        else (ACTIVE_CONFIG.forge_type or ACTIVE_CONFIG.forge_provider or "auto")
+    )
+    provider = raw_provider.strip().lower()
+    host = ACTIVE_CONFIG.forge_host.strip() or None
+    project_path = ACTIVE_CONFIG.forge_project.strip() or None
+
+    if bin_name == "glab" and provider == "auto":
+        provider = "gitlab"
+
+    if provider in {"auto", "gitlab"} and (provider == "auto" or project_path is None):
+        try:
+            remote_res = subprocess.run(
+                ["git", "remote", "get-url", "origin"],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+            if remote_res.returncode == 0 and remote_res.stdout.strip():
+                detected_type, detected_host, detected_project = parse_git_remote(
+                    remote_res.stdout.strip()
+                )
+                if provider == "auto":
+                    provider = detected_type
+                if host is None:
+                    host = detected_host
+                if project_path is None:
+                    project_path = detected_project
+        except Exception:
+            pass
+
+    if provider == "gitlab":
+        return ("gitlab", host, project_path)
+    return ("github", host, project_path)
+
+
+def _is_gitlab_runtime(cli_bin: str | None = None) -> bool:
+    """Return True when the active daemon runtime targets GitLab (`glab`)."""
+    provider, _, _ = _resolve_runtime_forge_provider(cli_bin)
+    return provider == "gitlab"
+
+
+def _make_gitlab_forge(glab_bin: str = "glab") -> GitLabForge:
+    """Create a `GitLabForge` bound to active runtime callables and project metadata."""
+    _, host, project_path = _resolve_runtime_forge_provider(glab_bin)
+    effective_bin = glab_bin if Path(glab_bin).name.lower() != "gh" else "glab"
+    return GitLabForge(
+        repo_root=REPO_ROOT,
+        glab_bin=effective_bin,
+        project_path=project_path,
+        host=host,
+        daemon_tag=DAEMON_TAG,
+        run_cmd_fn=run_cmd,
+        check_network_fn=check_network_connectivity,
+        wait_network_fn=wait_for_network_connectivity,
+    )
+
+
+def _make_active_forge(cli_bin: str = "gh") -> GitHubForge | GitLabForge:
+    """Return `GitLabForge` for GitLab repositories or `_make_github_forge` otherwise."""
+    if _is_gitlab_runtime(cli_bin):
+        return _make_gitlab_forge(cli_bin)
+    return _make_github_forge(cli_bin)
+
+
+def _update_pr_description_cmd(cli_bin: str, pr_number: int | str, body: str) -> None:
+    """Update PR/MR description via `glab mr update` (GitLab) or `gh pr edit` (GitHub)."""
+    if _is_gitlab_runtime(cli_bin):
+        effective_bin = cli_bin if Path(cli_bin).name.lower() != "gh" else "glab"
+        run_cmd(
+            [effective_bin, "mr", "update", str(pr_number), "--description", body, "--yes"],
+            check=False,
+        )
+    else:
+        run_cmd(
+            [cli_bin, "pr", "edit", str(pr_number), "--body", body],
+            check=False,
+        )
+
+
 def get_github_repo(gh_bin: str = "gh") -> str:
-    """Return the GitHub `owner/repo` slug for the repository."""
-    return _make_github_forge(gh_bin).get_repo_slug()
+    """Return the `owner/repo` (or `group/subgroup/repo`) slug for the repository."""
+    return _make_active_forge(gh_bin).get_repo_slug()
 
 
-def get_open_prs(gh_bin: str, non_blocking: bool = False) -> list[dict[str, str]]:
-    """Return active open pull requests for the repository."""
-    return _make_github_forge(gh_bin).list_open_prs_raw(non_blocking=non_blocking)
+def get_open_prs(gh_bin: str, non_blocking: bool = False) -> list[dict[str, Any]]:
+    """Return active open pull/merge requests for the repository."""
+    return _make_active_forge(gh_bin).list_open_prs_raw(non_blocking=non_blocking)
 
 
 def get_branch_pr_status(gh_bin: str, branch_name: str) -> dict[str, Any] | None:
-    """Return PR metadata for a branch across all states (OPEN, MERGED, CLOSED).
+    """Return PR/MR metadata for a branch across all states (OPEN, MERGED, CLOSED).
 
-    Returns a dict with 'number', 'state', 'title', and 'url', or None if no PR exists.
+    Returns a dict with 'number', 'state', 'title', and 'url', or None if no PR/MR exists.
     """
-    return _make_github_forge(gh_bin).get_branch_pr_status(branch_name)
+    return _make_active_forge(gh_bin).get_branch_pr_status(branch_name)
 
 
 def get_pr_checks(gh_bin: str, pr_number: int | str) -> list[dict[str, Any]]:
-    """Fetch GitHub check runs for a PR."""
-    return _make_github_forge(gh_bin).get_pr_checks(pr_number)
+    """Fetch CI checks/jobs for a PR/MR."""
+    return _make_active_forge(gh_bin).get_pr_checks(pr_number)
 
 
 def format_interval(seconds: int) -> str:
@@ -1059,8 +1206,8 @@ def format_interval(seconds: int) -> str:
 
 
 def mark_pr_ci_green(gh_bin: str, pr_number: int) -> bool:
-    """Inspect PR description and ensure CI checkbox in Definition of Done is marked [x]."""
-    return _make_github_forge(gh_bin).mark_pr_ci_green(pr_number)
+    """Inspect PR/MR description and ensure CI checkbox in Definition of Done is marked [x]."""
+    return _make_active_forge(gh_bin).mark_pr_ci_green(pr_number)
 
 
 def get_current_branch() -> str:
@@ -1093,6 +1240,14 @@ def update_main(base_branch: str | None = None) -> None:
         if res.returncode == 0:
             break
         err_msg = (res.stderr or res.stdout or "").strip()
+        if "couldn't find remote ref" in err_msg.lower():
+            logger.info(
+                "Remote branch 'origin/%s' not found on empty remote; initializing '%s'...",
+                base,
+                base,
+            )
+            ensure_base_branch_initialized(REPO_ROOT, base, run_cmd_fn=run_cmd)
+            return
         logger.warning(
             "git fetch origin %s failed (attempt %d/%d): %s",
             base,
@@ -2413,16 +2568,13 @@ def ensure_pr_opened(
                 pr_num_open = existing_pr.get("number")
                 if pr_num_open:
                     pr_body_open = build_pr_description(prompt_path, branch_name, base_branch=base)
-                    run_cmd(
-                        [gh_bin, "pr", "edit", str(pr_num_open), "--body", pr_body_open],
-                        check=False,
-                    )
+                    _update_pr_description_cmd(gh_bin, pr_num_open, pr_body_open)
                     questions = _resolve_phase_0000_questions()
                     if questions and not (IMPLEMENTED_DIR / prompt_path.name).is_file():
                         q_comment = (
                             f"{DAEMON_TAG}\n\n{format_phase_0000_questions_comment(questions)}"
                         )
-                        _make_github_forge(gh_bin).post_pr_comment(int(pr_num_open), q_comment)
+                        _make_active_forge(gh_bin).post_pr_comment(int(pr_num_open), q_comment)
             return True
 
     logger.info("Pushing branch '%s' to origin...", branch_name)
@@ -2443,8 +2595,9 @@ def ensure_pr_opened(
     pr_title = f"feat({prompt_path.stem}): implement {prompt_path.stem}"
     pr_body = build_pr_description(prompt_path, branch_name, base_branch=base)
 
-    logger.info("Opening pull request via gh pr create...")
-    create_res = _make_github_forge(gh_bin).create_pr_with_body(
+    forge_create_label = "glab mr create" if _is_gitlab_runtime(gh_bin) else "gh pr create"
+    logger.info("Opening pull/merge request via %s...", forge_create_label)
+    create_res = _make_active_forge(gh_bin).create_pr_with_body(
         branch=branch_name,
         base_branch=base,
         title=pr_title,
@@ -2477,10 +2630,10 @@ def ensure_pr_opened(
                     else:
                         pr_num_created = 1
                 q_comment = f"{DAEMON_TAG}\n\n{format_phase_0000_questions_comment(questions)}"
-                _make_github_forge(gh_bin).post_pr_comment(pr_num_created, q_comment)
+                _make_active_forge(gh_bin).post_pr_comment(pr_num_created, q_comment)
         return True
     err_out = (create_res.stderr or "") + ("\n" + create_res.stdout if create_res.stdout else "")
-    if "No commits between" in err_out:
+    if "No commits between" in err_out or "contains no changes" in err_out.lower():
         logger.info(
             "Branch '%s' has no commits ahead of main or is already merged into main.",
             branch_name,
@@ -2566,9 +2719,9 @@ def save_processed_comment_ids(pr_number: int | str, comment_ids: Iterable[str |
 
 
 def fetch_unhandled_pr_feedback(gh_bin: str, pr_number: int | str) -> list[dict[str, Any]]:
-    """Fetch unhandled review comments, review summaries, and issue comments on a PR."""
+    """Fetch unhandled review comments, review summaries, and issue comments on a PR/MR."""
     processed_ids = load_processed_comment_ids(pr_number)
-    unhandled, approved_ids = _make_github_forge(gh_bin).fetch_unprocessed_reviews(
+    unhandled, approved_ids = _make_active_forge(gh_bin).fetch_unprocessed_reviews(
         int(pr_number), list(processed_ids)
     )
     for rid in approved_ids:
@@ -2723,7 +2876,7 @@ def address_pr_feedback(
     else:
         logger.info("No code changes were made for review feedback (inquiry response).")
 
-    # 7. Post a detailed reply comment on GitHub PR
+    # 7. Post a detailed reply comment on PR/MR
     agent_summary = extract_latest_agent_summary()
     if is_phase_0000_prompt(prompt_path):
         pr_desc_candidate = (
@@ -2733,21 +2886,18 @@ def address_pr_feedback(
         )
         if pr_desc_candidate.is_file():
             updated_body = build_pr_description(prompt_path, branch_name)
-            run_cmd(
-                [gh_bin, "pr", "edit", str(pr_number), "--body", updated_body],
-                check=False,
-            )
+            _update_pr_description_cmd(gh_bin, pr_number, updated_body)
 
         questions = extract_phase_0000_questions(REPO_ROOT, agent_summary)
         if questions and not (IMPLEMENTED_DIR / prompt_path.name).is_file():
             comment_body = f"{DAEMON_TAG}\n\n{format_phase_0000_questions_comment(questions)}"
-            _make_github_forge(gh_bin).post_pr_comment(int(pr_number), comment_body)
+            _make_active_forge(gh_bin).post_pr_comment(int(pr_number), comment_body)
         elif (IMPLEMENTED_DIR / prompt_path.name).is_file() or is_phase_0000_complete(
             REPO_ROOT, prompt_path
         ):
             completion_msg = format_phase_0000_completion_comment(REPO_ROOT)
             comment_body = f"{DAEMON_TAG}\n\n{completion_msg}"
-            _make_github_forge(gh_bin).post_pr_comment(int(pr_number), comment_body)
+            _make_active_forge(gh_bin).post_pr_comment(int(pr_number), comment_body)
         else:
             commit_note = (
                 f"in commit `{current_sha}`"
@@ -2761,7 +2911,7 @@ def address_pr_feedback(
                 agent_summary_trunc = truncate_pr_comment(agent_summary)
                 comment_parts.append(f"### Findings & Response:\n{agent_summary_trunc}")
             comment_body = "\n\n".join(comment_parts)
-            _make_github_forge(gh_bin).post_pr_comment(int(pr_number), comment_body)
+            _make_active_forge(gh_bin).post_pr_comment(int(pr_number), comment_body)
     else:
         commit_note = (
             f"in commit `{current_sha}`"
@@ -2779,7 +2929,7 @@ def address_pr_feedback(
             "Definition of Done checks (`make check`) passed locally. Ready for re-review."
         )
         comment_body = "\n\n".join(comment_parts)
-        _make_github_forge(gh_bin).post_pr_comment(int(pr_number), comment_body)
+        _make_active_forge(gh_bin).post_pr_comment(int(pr_number), comment_body)
 
     # 8. Mark comment IDs as processed and reset attempt counter
     comment_ids = [c["id"] for c in new_comments if c.get("id")]
@@ -2798,8 +2948,10 @@ CI_BILLING_OR_QUOTA_PATTERNS: tuple[str, ...] = _FORGE_CI_BILLING_OR_QUOTA_PATTE
 
 
 def is_ci_billing_or_quota_failure(run_info_or_logs: dict[str, Any] | str | None) -> bool:
-    """Return True if a CI run failed due to GitHub Actions billing, spending limit, or quota."""
-    return _forge_is_ci_billing_or_quota_failure(run_info_or_logs)
+    """Return True if a CI run failed due to cloud CI billing, spending limit, or quota."""
+    return _forge_is_ci_billing_or_quota_failure(run_info_or_logs) or is_gitlab_ci_quota_failure(
+        run_info_or_logs
+    )
 
 
 def verify_local_tests_for_pr(
@@ -2840,9 +2992,9 @@ def verify_local_tests_for_pr(
 
 
 def fetch_latest_failed_ci_run(gh_bin: str, branch_name: str) -> dict[str, Any] | None:
-    """Check if the latest workflow run for branch_name failed and fetch its logs."""
-    run = _make_github_forge(gh_bin).fetch_latest_failed_ci_run(branch_name)
-    if run is not None:
+    """Check if the latest workflow/pipeline run for branch_name failed and fetch its logs."""
+    run = _make_active_forge(gh_bin).fetch_latest_failed_ci_run(branch_name)
+    if run is not None and not run.get("billing_or_quota_failure"):
         run["billing_or_quota_failure"] = is_ci_billing_or_quota_failure(run.get("failed_logs", ""))
     return run
 
@@ -2968,7 +3120,7 @@ def address_ci_failure(
         "Local Definition of Done checks (`make check`) passed. Waiting for re-run."
     )
     comment_body = "\n\n".join(comment_parts)
-    _make_github_forge(gh_bin).post_pr_comment(int(pr_number), comment_body)
+    _make_active_forge(gh_bin).post_pr_comment(int(pr_number), comment_body)
 
     # 8. Record run_id as processed
     save_processed_comment_ids(pr_number, [f"ci-run-{run_id}"])
@@ -3090,10 +3242,7 @@ def wait_for_pr_merge(
                             "this pull request.\n\n"
                             "Automated review addressing has been paused for manual inspection."
                         )
-                        run_cmd(
-                            [gh_bin, "pr", "comment", str(pr_number), "--body", comment_body],
-                            check=False,
-                        )
+                        _make_active_forge(gh_bin).post_pr_comment(int(pr_number), comment_body)
                         sys.exit(1)
 
                     logger.info(
@@ -3151,16 +3300,8 @@ def wait_for_pr_merge(
                                     "Automated review addressing has been paused for manual "
                                     "inspection."
                                 )
-                                run_cmd(
-                                    [
-                                        gh_bin,
-                                        "pr",
-                                        "comment",
-                                        str(pr_number),
-                                        "--body",
-                                        comment_body,
-                                    ],
-                                    check=False,
+                                _make_active_forge(gh_bin).post_pr_comment(
+                                    int(pr_number), comment_body
                                 )
                                 sys.exit(1)
                             else:
@@ -3285,16 +3426,8 @@ def wait_for_pr_merge(
                                         "quota and tokens. Please inspect the CI failure logs and "
                                         "repository state manually."
                                     )
-                                    run_cmd(
-                                        [
-                                            gh_bin,
-                                            "pr",
-                                            "comment",
-                                            str(pr_number),
-                                            "--body",
-                                            comment_body,
-                                        ],
-                                        check=False,
+                                    _make_active_forge(gh_bin).post_pr_comment(
+                                        int(pr_number), comment_body
                                     )
                                     save_processed_comment_ids(pr_number, [run_id_key])
                                     sys.exit(1)
@@ -3477,6 +3610,8 @@ def reconcile_startup_branch(
     Returns:
         (current_branch, active_branch_candidate, active_branch_feedback)
     """
+    global _LAST_RECONCILE_OPENED_PR
+    _LAST_RECONCILE_OPENED_PR = False
     base = base_branch or BASE_BRANCH
     prefix = branch_prefix or BRANCH_PREFIX
     current_branch = get_current_branch()
@@ -3597,6 +3732,7 @@ def reconcile_startup_branch(
                         "Failed to open PR for branch '%s'. Halting daemon.", current_branch
                     )
                     sys.exit(1)
+                _LAST_RECONCILE_OPENED_PR = True
                 return (current_branch, None, None)
             else:
                 logger.warning(
@@ -3789,7 +3925,12 @@ def main() -> None:
             sys.stderr.write(f"Error: {exc}\n")
             sys.exit(1)
         configure_runtime(runtime_cfg)
+        if runtime_cfg.agent_model and not any(
+            arg == "--model" or arg.startswith("--model=") for arg in sys.argv[1:]
+        ):
+            args.model = runtime_cfg.agent_model
 
+    is_gitlab = _is_gitlab_runtime()
     gh_bin = get_gh_bin()
     agy_bin = None
     if not args.dry_run:
@@ -3798,7 +3939,10 @@ def main() -> None:
 
     logger.info("=== Blue Team Harness Daemon Started (Sandboxed) ===")
     logger.info("Repository root   : %s", REPO_ROOT)
-    logger.info("GitHub CLI        : %s", gh_bin)
+    if is_gitlab:
+        logger.info("GitLab CLI        : %s", gh_bin)
+    else:
+        logger.info("GitHub CLI        : %s", gh_bin)
     logger.info("Antigravity CLI   : %s", agy_bin or "(dry-run mode)")
     logger.info("Model             : %s", args.model or "(CLI default)")
     logger.info("Reasoning Effort  : %s", effort_val or "(none)")
@@ -3815,6 +3959,12 @@ def main() -> None:
             current_branch, active_branch_candidate, active_branch_feedback = (
                 reconcile_startup_branch(gh_bin)
             )
+            if args.once and _LAST_RECONCILE_OPENED_PR:
+                logger.info(
+                    "Run-once flag specified after opening PR/MR for '%s'. Exiting.",
+                    current_branch,
+                )
+                break
 
             if not active_branch_candidate:
                 # Step 1: Wait for any currently open PRs to be merged with exponential backoff
@@ -3891,13 +4041,25 @@ def main() -> None:
                         in {RepoBootstrapState.BRIEF_ONLY, RepoBootstrapState.EMPTY_REPO}
                         and not (IMPLEMENTED_DIR / PHASE_0000_FILENAME).is_file()
                     ):
-                        logger.info(
-                            "Repository bootstrap state detected: %s. Scaffolding %s...",
-                            bootstrap_state.value,
-                            PHASE_0000_FILENAME,
-                        )
-                        ensure_base_branch_initialized(REPO_ROOT, BASE_BRANCH, run_cmd_fn=run_cmd)
-                        next_prompt = scaffold_phase_0000_prompt(REPO_ROOT, bootstrap_state)
+                        if args.dry_run:
+                            logger.info(
+                                "[DRY-RUN] Repository bootstrap state detected: %s. "
+                                "Would initialize '%s' (if needed) and scaffold %s.",
+                                bootstrap_state.value,
+                                BASE_BRANCH,
+                                PHASE_0000_FILENAME,
+                            )
+                            next_prompt = QUEUED_DIR / PHASE_0000_FILENAME
+                        else:
+                            logger.info(
+                                "Repository bootstrap state detected: %s. Scaffolding %s...",
+                                bootstrap_state.value,
+                                PHASE_0000_FILENAME,
+                            )
+                            ensure_base_branch_initialized(
+                                REPO_ROOT, BASE_BRANCH, run_cmd_fn=run_cmd
+                            )
+                            next_prompt = scaffold_phase_0000_prompt(REPO_ROOT, bootstrap_state)
                     else:
                         logger.info(
                             "✨ Queue is empty! All prompts in prompts/queued/ "
