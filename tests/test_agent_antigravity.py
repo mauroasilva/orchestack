@@ -690,3 +690,55 @@ def test_read_file_denial_extraction_and_security_gate_whitelisting(
     assert "read_file(/private/tmp/bth-oldcode)" in allow_list
     assert "read_file(/tmp/bth-oldcode)" in allow_list
     assert not any(r.startswith("command(") for r in allow_list)
+
+
+def test_sqlite_polling_closes_fds_and_ensure_open_file_limit(tmp_path: Path) -> None:
+    import contextlib
+    import gc
+    import importlib
+    import os
+    import sys
+    from typing import Any
+
+    db_file = tmp_path / "conversation_summaries.db"
+    with contextlib.closing(sqlite3.connect(db_file)) as con:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT, last_modified_time INTEGER)"
+        )
+        con.execute("INSERT INTO conversation_summaries VALUES ('conv-wal-1', 1760000000)")
+        con.commit()
+
+    brain_dir = tmp_path / "brain"
+    brain_dir.mkdir()
+
+    # Disable automatic cyclic GC so unclosed sqlite3 connections cannot be masked by GC sweeps
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        fd_dir = Path("/dev/fd")
+        before_fds = len(os.listdir(fd_dir)) if fd_dir.is_dir() else 0
+        for _ in range(300):
+            cid = get_latest_conversation_id(brain_dir=brain_dir, summaries_db=db_file)
+            assert cid == "conv-wal-1"
+        after_fds = len(os.listdir(fd_dir)) if fd_dir.is_dir() else 0
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+
+    if Path("/dev/fd").is_dir():
+        assert after_fds - before_fds <= 2
+
+    scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    daemon_mod: Any = importlib.import_module("daemon_runner")
+
+    import resource
+
+    with (
+        patch.object(resource, "getrlimit", return_value=(256, 65536)),
+        patch.object(resource, "setrlimit") as mock_setrlimit,
+    ):
+        daemon_mod._ensure_open_file_limit(10240)
+        mock_setrlimit.assert_called_once_with(resource.RLIMIT_NOFILE, (10240, 65536))

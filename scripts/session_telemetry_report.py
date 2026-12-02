@@ -37,6 +37,7 @@ Options:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import json
 import re
@@ -158,7 +159,7 @@ def load_conversation_titles() -> dict[str, str]:
     for db_path in (CLI_SUMMARIES_DB, IDE_SUMMARIES_DB):
         if db_path.is_file():
             try:
-                with sqlite3.connect(db_path) as conn:
+                with contextlib.closing(sqlite3.connect(db_path)) as conn:
                     for row in conn.execute(
                         "SELECT conversation_id, title FROM conversation_summaries"
                     ):

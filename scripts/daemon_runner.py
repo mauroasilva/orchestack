@@ -291,6 +291,24 @@ def configure_runtime(config: RepoConfig) -> RepoConfig:
     return config
 
 
+def _ensure_open_file_limit(min_soft: int = 10240) -> None:
+    """Raise soft `RLIMIT_NOFILE` (macOS defaults to 256) to prevent `EMFILE` in long runs."""
+    with contextlib.suppress(Exception):
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft >= min_soft:
+            return
+        for candidate in (min_soft, 4096, 2048):
+            desired = candidate if hard == resource.RLIM_INFINITY else min(candidate, hard)
+            if desired <= soft:
+                break
+            with contextlib.suppress(ValueError, OSError):
+                resource.setrlimit(resource.RLIMIT_NOFILE, (desired, hard))
+                logger.debug("Raised RLIMIT_NOFILE soft limit from %d to %d", soft, desired)
+                break
+
+
 def find_binary(name: str, extra_paths: list[Path] | None = None) -> str | None:
     """Find executable in PATH or extra specified locations."""
     found = shutil.which(name)
@@ -1526,7 +1544,9 @@ def run_session_process(
                 now = time.time()
 
                 # Periodically refresh conversation ID for live progress reporting
-                sync_interval = 1.0 if conv_id is None else 15.0
+                sync_interval = (
+                    (1.0 if now - start_time < 15.0 else 5.0) if conv_id is None else 15.0
+                )
                 if now - last_sync > sync_interval:
                     conv_id = get_latest_conversation_id(since_timestamp=proc_start_time)
                     last_sync = now
@@ -1606,6 +1626,11 @@ def run_session_process(
             if proc.poll() is None:
                 proc.kill()
             sys.exit(0)
+        finally:
+            if proc.stdout is not None:
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+            reader_thread.join(timeout=1.0)
 
         proc.wait()
 
@@ -3819,6 +3844,7 @@ def reconcile_startup_branch(
 
 
 def main() -> None:
+    _ensure_open_file_limit()
     parser = argparse.ArgumentParser(description="Blue Team Harness Prompt Daemon Runner")
     parser.add_argument(
         "--repo",

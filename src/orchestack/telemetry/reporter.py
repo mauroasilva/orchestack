@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import json
 import re
@@ -486,7 +487,7 @@ def load_antigravity_titles(
         if not db_path.is_file():
             continue
         try:
-            with sqlite3.connect(db_path) as conn:
+            with contextlib.closing(sqlite3.connect(db_path)) as conn:
                 tables = {
                     str(r[0])
                     for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")

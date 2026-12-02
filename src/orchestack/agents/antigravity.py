@@ -206,15 +206,12 @@ def get_latest_conversation_id(
     db_mtime: float | None = None
     if resolved_summaries_db.exists():
         try:
-            with sqlite3.connect(resolved_summaries_db) as con:
-                row = (
-                    con.cursor()
-                    .execute(
+            with contextlib.closing(sqlite3.connect(resolved_summaries_db)) as con:
+                with contextlib.closing(con.cursor()) as cur:
+                    row = cur.execute(
                         "SELECT conversation_id, last_modified_time FROM conversation_summaries "
                         "ORDER BY last_modified_time DESC LIMIT 1"
-                    )
-                    .fetchone()
-                )
+                    ).fetchone()
                 if row:
                     db_conv_id = str(row[0])
                     db_mtime = _normalize_db_timestamp(row[1])
