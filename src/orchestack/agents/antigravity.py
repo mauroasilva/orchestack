@@ -851,8 +851,10 @@ def extract_denied_permission(
                             if perm_kind == "write_file" and name in (
                                 "write_to_file",
                                 "replace_file_content",
+                                "write_file",
+                                "edit_file",
                             ):
-                                raw_target = args.get("TargetFile")
+                                raw_target = args.get("TargetFile") or args.get("Path")
                                 if raw_target:
                                     raw_str = str(raw_target).strip()
                                     if raw_str.startswith('"') and raw_str.endswith('"'):
@@ -863,6 +865,26 @@ def extract_denied_permission(
                                     else:
                                         target = raw_str
                                     return perm_kind, target
+                            elif perm_kind == "read_file" and name in (
+                                "read_file",
+                                "view_file",
+                                "view_file_outline",
+                            ):
+                                raw_target = (
+                                    args.get("Path")
+                                    or args.get("AbsolutePath")
+                                    or args.get("TargetFile")
+                                )
+                                if raw_target:
+                                    raw_str = str(raw_target).strip()
+                                    if raw_str.startswith('"') and raw_str.endswith('"'):
+                                        try:
+                                            target = json.loads(raw_str)
+                                        except Exception:
+                                            target = raw_str.strip('"')
+                                    else:
+                                        target = raw_str
+                                    return "read_file", target
                             elif perm_kind in ("command", "unsandboxed") and name == "run_command":
                                 raw_target = args.get("CommandLine")
                                 if raw_target:
@@ -987,7 +1009,7 @@ def initialize_baseline_permissions(
         deny_list = perms["deny"]
 
         # 4. Remove blanket ask rules so granular allow rules take effect
-        for item in ("command(*)", "write_file(*)", "unsandboxed(*)"):
+        for item in ("command(*)", "write_file(*)", "read_file(*)", "unsandboxed(*)"):
             if item in ask_list:
                 ask_list.remove(item)
                 logger.info("Removed '%s' from ask list to enable granular allow rules.", item)
@@ -1037,6 +1059,82 @@ def add_allowed_rules(
         resolved_settings.write_text(json.dumps(data, indent=2), encoding="utf-8")
     except Exception as e:
         logger.error("Failed to write rule to settings.json: %s", e)
+
+
+def _expand_tmp_path_aliases(path_str: str) -> list[str]:
+    """Return `path_str` plus macOS `/tmp` <-> `/private/tmp` and resolved aliases."""
+    aliases: list[str] = [path_str]
+    if path_str == "/private/tmp":
+        aliases.append("/tmp")
+    elif path_str.startswith("/private/tmp/"):
+        aliases.append("/tmp/" + path_str.removeprefix("/private/tmp/"))
+    elif path_str == "/tmp":
+        aliases.append("/private/tmp")
+    elif path_str.startswith("/tmp/"):
+        aliases.append("/private/tmp/" + path_str.removeprefix("/tmp/"))
+
+    with contextlib.suppress(OSError):
+        resolved = str(Path(path_str).resolve())
+        if resolved not in aliases:
+            aliases.append(resolved)
+
+    deduped: list[str] = []
+    for item in aliases:
+        if item and item not in deduped:
+            deduped.append(item)
+    return deduped
+
+
+def build_read_file_allow_rules(
+    target: str,
+    *,
+    directory_scope: bool = False,
+) -> list[str]:
+    """Build `read_file(...)` allowlist rules for a file or its enclosing directory."""
+    cleaned = target.strip()
+    if not cleaned:
+        return []
+
+    rules: list[str] = []
+    if directory_scope:
+        if cleaned.startswith(("/private/tmp/", "/tmp/")):
+            rel = cleaned.removeprefix("/private/tmp/").removeprefix("/tmp/").strip("/")
+            parts = [seg for seg in rel.split("/") if seg]
+            if len(parts) >= 2 or (len(parts) == 1 and cleaned.endswith("/")):
+                base_dir = f"/private/tmp/{parts[0]}"
+            elif len(parts) == 1:
+                with contextlib.suppress(OSError):
+                    if Path(cleaned).is_dir():
+                        base_dir = f"/private/tmp/{parts[0]}"
+                    else:
+                        base_dir = "/private/tmp"
+                if "base_dir" not in locals():
+                    base_dir = "/private/tmp"
+            else:
+                base_dir = "/private/tmp"
+        else:
+            p = Path(cleaned.rstrip("/"))
+            is_dir = cleaned.endswith("/")
+            if not is_dir:
+                with contextlib.suppress(OSError):
+                    is_dir = p.is_dir()
+            base_dir = str(p if is_dir else p.parent)
+
+        for alias in _expand_tmp_path_aliases(base_dir.rstrip("/")):
+            for candidate in (f"read_file({alias})", f"read_file({alias}/)"):
+                if candidate not in rules:
+                    rules.append(candidate)
+        return rules
+
+    for alias in _expand_tmp_path_aliases(cleaned.rstrip("/")):
+        rule = f"read_file({alias})"
+        if rule not in rules:
+            rules.append(rule)
+        if cleaned.endswith("/"):
+            slash_rule = f"read_file({alias}/)"
+            if slash_rule not in rules:
+                rules.append(slash_rule)
+    return rules
 
 
 def whitelist_command_in_settings(
@@ -1413,6 +1511,12 @@ class AntigravityAgent(AgentBackend):
                         ],
                         settings_file=self.settings_file,
                     )
+            elif denial.tool_name == "read_file":
+                if denial.resource:
+                    rules = build_read_file_allow_rules(denial.resource, directory_scope=True)
+                    add_allowed_rules(rules, settings_file=self.settings_file)
+                else:
+                    return False
             elif denial.tool_name in ("command", "unsandboxed"):
                 target = denial.resource or denial.command_prefix or ""
                 if not target:

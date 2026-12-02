@@ -44,6 +44,7 @@ from orchestack.agents.antigravity import (  # noqa: E402
 )
 from orchestack.agents.antigravity import (  # noqa: E402
     AntigravityAgent,
+    build_read_file_allow_rules,
 )
 from orchestack.agents.antigravity import (  # noqa: E402
     _get_conversation_mtime as _agy_get_conversation_mtime,
@@ -601,6 +602,9 @@ def prompt_user_permission_action(
     elif perm_kind == "write_file":
         print("🔒 [SECURITY GATE] File write was denied by the sandbox policy:")
         print(f"   Target: {target or 'Workspace file write'}")
+    elif perm_kind == "read_file":
+        print("🔒 [SECURITY GATE] File read outside workspace was denied by the sandbox policy:")
+        print(f"   Target: {target or 'External file read'}")
     elif perm_kind == "unsandboxed":
         print("🔒 [SECURITY GATE] Unsandboxed execution (network/host) was denied:")
         print(f"   Command: {target or 'External process'}")
@@ -731,6 +735,65 @@ def prompt_user_permission_action(
                 return "abort", None
             print("Invalid choice. Please enter 1, 2, 3, 4, or 5.")
 
+    elif perm_kind == "read_file":
+        rules_dir = build_read_file_allow_rules(target or "", directory_scope=True)
+        rules_file = build_read_file_allow_rules(target or "", directory_scope=False)
+
+        print("\nHow would you like to handle this file read permission?")
+        if rules_dir:
+            print(f"  [1] Allow reading all files in directory:\n      {', '.join(rules_dir[:2])}")
+        else:
+            print("  [1] Enter directory path to allow reading")
+        if rules_file:
+            print(f"  [2] Allow reading this specific file only:\n      {rules_file[0]}")
+        print("  [3] Enter custom pattern (e.g. read_file(/private/tmp/bth-oldcode/))")
+        print("  [4] Send redirect message to session (Deny read and instruct agent to pivot)")
+        print("  [5] Deny and abort (keep branch for inspection)")
+
+        while True:
+            try:
+                choice = input("\nSelect an option [1-5]: ").strip()
+            except EOFError:
+                default_msg = (
+                    "Do not read files outside repository root via read_file. "
+                    "Use workspace files or allowed git commands."
+                )
+                return "redirect", default_msg
+            if choice == "1":
+                if rules_dir:
+                    add_allowed_rules(rules_dir)
+                    return "allow", rules_dir[0]
+                custom_dir = input("Enter directory path to allow: ").strip()
+                if custom_dir:
+                    built = build_read_file_allow_rules(custom_dir, directory_scope=True)
+                    add_allowed_rules(built)
+                    return "allow", built[0]
+            if choice == "2" and rules_file:
+                add_allowed_rules(rules_file)
+                return "allow", rules_file[0]
+            if choice == "3":
+                custom = input("Enter rule pattern: ").strip()
+                if custom:
+                    if not custom.startswith("read_file(") and "(" not in custom:
+                        custom = f"read_file({custom})"
+                    add_allowed_rules(custom)
+                    return "allow", custom
+            if choice == "4":
+                print("\nEnter guidance message to redirect session (press Enter for default):")
+                default_msg = (
+                    "Do not read files outside repository root via read_file. "
+                    "Confine read_file calls to the active workspace."
+                )
+                print(f'Default: "{default_msg}"')
+                guidance = input("> ").strip()
+                if not guidance:
+                    guidance = default_msg
+                return "redirect", guidance
+            if choice == "5":
+                print("Permission denied. Halting execution.")
+                return "abort", None
+            print("Invalid choice. Please enter 1, 2, 3, 4, or 5.")
+
     elif perm_kind == "unsandboxed":
         cmd_str = target or ""
         binary = cmd_str.split()[0] if cmd_str.split() else cmd_str
@@ -830,7 +893,7 @@ def prompt_user_permission_action(
             if choice == "3":
                 custom = input("Enter rule pattern: ").strip()
                 if custom:
-                    if not custom.startswith("command("):
+                    if not custom.startswith("command(") and "(" not in custom:
                         custom = f"command({custom})"
                     add_allowed_rules(custom)
                     return "allow", custom

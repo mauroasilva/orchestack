@@ -610,3 +610,83 @@ def test_run_turn_success_and_timeout(tmp_path: Path) -> None:
     assert timeout_res.error_message is not None
     assert "timed out" in timeout_res.error_message
     assert "Partial output" in timeout_res.last_response
+
+
+def test_read_file_denial_extraction_and_security_gate_whitelisting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+    import sys
+    from typing import Any
+
+    from orchestack.agents.antigravity import build_read_file_allow_rules
+
+    dir_rules = build_read_file_allow_rules(
+        "/private/tmp/bth-oldcode/pyproject.toml",
+        directory_scope=True,
+    )
+    assert "read_file(/private/tmp/bth-oldcode)" in dir_rules
+    assert "read_file(/private/tmp/bth-oldcode/)" in dir_rules
+    assert "read_file(/tmp/bth-oldcode)" in dir_rules
+    assert "read_file(/tmp/bth-oldcode/)" in dir_rules
+
+    file_rules = build_read_file_allow_rules(
+        "/private/tmp/bth-oldcode/pyproject.toml",
+        directory_scope=False,
+    )
+    assert "read_file(/private/tmp/bth-oldcode/pyproject.toml)" in file_rules
+    assert "read_file(/tmp/bth-oldcode/pyproject.toml)" in file_rules
+
+    brain_dir = tmp_path / "brain"
+    conv_logs = brain_dir / "conv-read-1" / ".system_generated" / "logs"
+    conv_logs.mkdir(parents=True)
+    (conv_logs / "transcript_full.jsonl").write_text(
+        json.dumps(
+            {
+                "created_at": "2026-12-02T08:05:00Z",
+                "tool_calls": [
+                    {
+                        "name": "read_file",
+                        "args": {"Path": "/private/tmp/bth-oldcode/pyproject.toml"},
+                    }
+                ],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    jetski_out = (
+        'jetski: no output produced — a tool required the "read_file" permission '
+        "that headless mode cannot prompt for, so it was auto-denied."
+    )
+    perm_kind, target = extract_denied_permission(
+        jetski_out,
+        conv_id="conv-read-1",
+        brain_dir=brain_dir,
+        cli_log_file=tmp_path / "cli.log",
+    )
+    assert perm_kind == "read_file"
+    assert target == "/private/tmp/bth-oldcode/pyproject.toml"
+
+    scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    daemon_mod: Any = importlib.import_module("daemon_runner")
+
+    settings_file = tmp_path / "settings.json"
+    monkeypatch.setattr(daemon_mod, "SETTINGS_FILE", settings_file)
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "1")
+
+    action, detail = daemon_mod.prompt_user_permission_action(
+        ("read_file", "/private/tmp/bth-oldcode/pyproject.toml")
+    )
+    assert action == "allow"
+    assert detail == "read_file(/private/tmp/bth-oldcode)"
+
+    saved = json.loads(settings_file.read_text(encoding="utf-8"))
+    allow_list = saved["permissions"]["allow"]
+    assert "read_file(/private/tmp/bth-oldcode)" in allow_list
+    assert "read_file(/tmp/bth-oldcode)" in allow_list
+    assert not any(r.startswith("command(") for r in allow_list)
