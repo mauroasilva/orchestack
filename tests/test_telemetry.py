@@ -406,3 +406,142 @@ def test_legacy_telemetry_helpers(tmp_path: Path) -> None:
     all_dicts, by_prompt_dicts = collect_telemetry_dataset(repo_root=repo)
     assert isinstance(all_dicts, list)
     assert isinstance(by_prompt_dicts, dict)
+
+
+def test_multi_repo_telemetry_and_stats_isolation(tmp_path: Path) -> None:
+    """collect_multi_agent_telemetry and update_implementation_stats exclude foreign repos."""
+    import contextlib
+
+    from orchestack.telemetry.reporter import FOUNDATIONAL_SESSIONS, update_implementation_stats
+
+    sim_repo = tmp_path / "vmo2-sim-swap-app"
+    bth_repo = tmp_path / "BlueTeamHarness" / "app"
+    for r in (sim_repo, bth_repo):
+        (r / "prompts" / "implemented").mkdir(parents=True)
+        (r / "prompts" / "queued").mkdir(parents=True)
+        (r / "docs").mkdir(parents=True)
+
+    (sim_repo / "prompts" / "implemented" / "0001-api-core.md").write_text(
+        "# 0001\n", encoding="utf-8"
+    )
+    (sim_repo / "prompts" / "queued" / "0005-ios-core.md").write_text("# 0005\n", encoding="utf-8")
+    (bth_repo / "prompts" / "implemented" / "0005-analytical-sql-guard.md").write_text(
+        "# 0005\n", encoding="utf-8"
+    )
+
+    brain_dir = tmp_path / "brain"
+    empty_dir = tmp_path / "empty"
+    db_file = tmp_path / "conversation_summaries.db"
+
+    with contextlib.closing(sqlite3.connect(db_file)) as con:
+        con.execute(
+            "CREATE TABLE conversation_summaries ("
+            "conversation_id TEXT, "
+            "last_modified_time TEXT, "
+            "workspace_uris TEXT, "
+            "parent_conversation_id TEXT, "
+            "nesting_depth INTEGER, "
+            "killed INTEGER, "
+            "title TEXT"
+            ")"
+        )
+        con.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "conv-sim-1",
+                "2026-12-03T15:33:14Z",
+                json.dumps([sim_repo.resolve().as_uri()]),
+                "",
+                0,
+                0,
+                "Sim Swap 0001",
+            ),
+        )
+        con.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "conv-bth-5",
+                "2026-12-03T21:46:16Z",
+                json.dumps([bth_repo.resolve().as_uri()]),
+                "",
+                0,
+                0,
+                "BTH 0005",
+            ),
+        )
+        con.commit()
+
+    def _write_conv(cid: str, prompt_text: str, in_tok: int, out_tok: int) -> None:
+        ldir = brain_dir / cid / ".system_generated" / "logs"
+        ldir.mkdir(parents=True)
+        (ldir / "transcript_full.jsonl").write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "step_index": 0,
+                            "source": "USER",
+                            "type": "USER_INPUT",
+                            "created_at": "2026-12-03T15:00:00Z",
+                            "content": prompt_text,
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "step_index": 1,
+                            "source": "MODEL",
+                            "type": "PLANNER_RESPONSE",
+                            "created_at": "2026-12-03T15:10:00Z",
+                            "model": "gemini-4-carbon-high",
+                            "input_tokens": in_tok,
+                            "output_tokens": out_tok,
+                            "content": "Done.",
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    _write_conv(
+        "conv-sim-1",
+        "BlueTeamHarness - Prompt 0001: Implement prompts/queued/0001-api-core.md.",
+        50_000,
+        5_000,
+    )
+    _write_conv(
+        "conv-bth-5",
+        "BlueTeamHarness - Prompt 0005: Implement prompts/queued/0005-analytical-sql-guard.md.",
+        9_000_000,
+        500_000,
+    )
+    # Also plant one of Orchestack's FOUNDATIONAL_SESSIONS UUIDs in brain_dir
+    foundational_cid = next(iter(FOUNDATIONAL_SESSIONS.keys()))
+    _write_conv(foundational_cid, "Foundational Orchestack session", 2_000_000, 100_000)
+
+    sessions, by_prompt = collect_multi_agent_telemetry(
+        repo_root=sim_repo,
+        agy_cli_brain_dir=brain_dir,
+        agy_ide_brain_dir=empty_dir,
+        agy_summaries_dbs=(db_file,),
+        claude_projects_dir=empty_dir,
+        codex_sessions_dir=empty_dir,
+        daemon_logs_dirs=(),
+    )
+    assert [s.session_id for s in sessions] == ["conv-sim-1"]
+    assert set(by_prompt.keys()) == {"0001"}
+    assert "0005" not in by_prompt
+
+    stats_path = update_implementation_stats(
+        repo_root=sim_repo,
+        agy_cli_brain_dir=brain_dir,
+        agy_ide_brain_dir=empty_dir,
+        agy_summaries_dbs=(db_file,),
+        claude_projects_dir=empty_dir,
+        codex_sessions_dir=empty_dir,
+        daemon_logs_dirs=(),
+    )
+    md = stats_path.read_text(encoding="utf-8")
+    assert "`0001-api-core`" in md
+    assert "`0005-ios-core`" not in md

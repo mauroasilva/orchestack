@@ -991,6 +991,16 @@ def telemetry_cmd_entry(
             help="Optional destination path when updating implementation stats.",
         ),
     ] = None,
+    reset_stats: Annotated[
+        bool,
+        typer.Option(
+            "--reset-stats",
+            help=(
+                "Recompute docs/IMPLEMENTATION_STATS.md from live repo telemetry "
+                "without merging prior rows."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Generate unified session telemetry across Antigravity, Claude Code, and Codex."""
     fmt = "json" if as_json else output_format.strip().lower()
@@ -1014,6 +1024,7 @@ def telemetry_cmd_entry(
             written_stats_path = update_implementation_stats(
                 repo_root=target_root,
                 output_path=resolved_stats_file,
+                reset_existing=reset_stats,
                 report=TelemetryReport(
                     sessions=all_sessions,
                     by_prompt=by_prompt,

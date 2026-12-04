@@ -16,7 +16,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from orchestack.agents.claude_code import DEFAULT_CLAUDE_PROJECTS_DIR, parse_claude_stream_jsonl
+from orchestack.agents.antigravity import (
+    _inspect_transcript_affinity,
+    _load_db_conversation_records,
+    normalize_repo_paths,
+    workspace_uris_match_repo,
+)
+from orchestack.agents.claude_code import (
+    DEFAULT_CLAUDE_PROJECTS_DIR,
+    parse_claude_stream_jsonl,
+    project_slug_for_repo,
+)
 from orchestack.agents.codex import (
     DEFAULT_CODEX_SESSIONS_DIR,
     extract_thread_id_from_rollout_path,
@@ -307,6 +317,15 @@ def build_canonical_slug_map(
     return slug_map
 
 
+def _is_orchestack_repo(repo_root: Path | None) -> bool:
+    """Return `True` only when `repo_root` points to the Orchestack repository itself."""
+    if repo_root is None:
+        return True
+    with contextlib.suppress(OSError):
+        return (repo_root.resolve() / "src" / "orchestack").is_dir()
+    return False
+
+
 def infer_prompt_num(
     combined_user: str,
     *,
@@ -315,10 +334,13 @@ def infer_prompt_num(
     title: str = "",
     source_name: str = "",
     slug_map: Mapping[str, str] | None = None,
+    repo_root: Path | None = None,
 ) -> str | None:
     """Infer a 4-digit prompt number from user messages, sample text, title, or filename."""
-    # 1. Known foundational pair-programming sessions
-    if conv_id and conv_id in FOUNDATIONAL_SESSIONS:
+    is_orchestack = _is_orchestack_repo(repo_root)
+
+    # 1. Known foundational pair-programming sessions (only for Orchestack repo itself)
+    if is_orchestack and conv_id and conv_id in FOUNDATIONAL_SESSIONS:
         return FOUNDATIONAL_SESSIONS[conv_id]
 
     # 2. Explicit daemon log filename (e.g. session-0006-slug.log)
@@ -329,7 +351,8 @@ def infer_prompt_num(
 
     combined_all = f"{combined_user} {combined_sample}"
     if (
-        "blueteamharness" in combined_all.lower()
+        is_orchestack
+        and "blueteamharness" in combined_all.lower()
         and "orchestack" not in combined_all.lower()
         and conv_id not in FOUNDATIONAL_SESSIONS
     ):
@@ -345,6 +368,23 @@ def infer_prompt_num(
         return m_p.group(1)
 
     # 4. Explicit prompt file path in user messages
+    m_q_slug = re.search(
+        r"prompts/(?:queued|implemented)/((\d{4})-[A-Za-z0-9_-]+)\.md",
+        combined_user,
+    )
+    if m_q_slug:
+        full_slug = m_q_slug.group(1)
+        cand_num = m_q_slug.group(2)
+        if slug_map and cand_num in slug_map:
+            expected_slug = slug_map[cand_num]
+            if (
+                full_slug != expected_slug
+                and full_slug.removesuffix("-impl") != expected_slug
+                and cand_num != "0000"
+            ):
+                return None
+        return cand_num
+
     m_q = re.search(r"prompts/(?:queued|implemented)/(\d{4})-", combined_user)
     if m_q:
         return m_q.group(1)
@@ -434,9 +474,12 @@ def _register_antigravity_transcript(
 def discover_antigravity_sessions(
     cli_brain_dir: Path = CLI_BRAIN_DIR,
     ide_brain_dir: Path = IDE_BRAIN_DIR,
+    *,
+    repo_root: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Find all Antigravity session directories and their transcripts across CLI and IDE storage."""
     sessions: dict[str, dict[str, Any]] = {}
+    is_orchestack = _is_orchestack_repo(repo_root)
 
     for bdir in (cli_brain_dir, ide_brain_dir):
         try:
@@ -452,7 +495,7 @@ def discover_antigravity_sessions(
             pass
 
         # Direct path lookup fallback when directory listing on `bdir` is restricted by sandbox
-        if bdir in {CLI_BRAIN_DIR, IDE_BRAIN_DIR}:
+        if is_orchestack and bdir in {CLI_BRAIN_DIR, IDE_BRAIN_DIR}:
             for conv_id in FOUNDATIONAL_SESSIONS:
                 if conv_id in sessions:
                     continue
@@ -537,6 +580,8 @@ def parse_antigravity_transcript(
     files: Mapping[str, Any],
     slug_map: Mapping[str, str],
     db_titles: Mapping[str, str],
+    *,
+    repo_root: Path | None = None,
 ) -> SessionTelemetry | None:
     """Parse an Antigravity transcript JSONL into a `SessionTelemetry` record."""
     target_file: Path | None = files.get("full") or files.get("compact")
@@ -683,6 +728,7 @@ def parse_antigravity_transcript(
         title=title,
         source_name=target_file.name,
         slug_map=slug_map,
+        repo_root=repo_root,
     )
 
     duration_s = _compute_duration_from_timestamps(timestamps)
@@ -1002,17 +1048,43 @@ def parse_claude_session_file(
 def discover_claude_sessions(
     claude_projects_dir: Path = DEFAULT_CLAUDE_PROJECTS_DIR,
     slug_map: Mapping[str, str] | None = None,
+    *,
+    repo_root: Path | None = None,
 ) -> list[SessionTelemetry]:
-    """Discover and parse all Claude Code `.jsonl` transcripts under `~/.claude/projects`."""
+    """Discover and parse Claude Code `.jsonl` transcripts under `~/.claude/projects`."""
     results: list[SessionTelemetry] = []
     try:
         if not claude_projects_dir.is_dir():
             return results
-        paths = sorted(claude_projects_dir.glob("**/*.jsonl"))
+        if repo_root is not None:
+            scoped_dir = claude_projects_dir / project_slug_for_repo(repo_root)
+            if scoped_dir.is_dir():
+                paths = sorted(scoped_dir.glob("**/*.jsonl"))
+            elif claude_projects_dir == DEFAULT_CLAUDE_PROJECTS_DIR:
+                return results
+            else:
+                paths = sorted(claude_projects_dir.glob("**/*.jsonl"))
+        else:
+            paths = sorted(claude_projects_dir.glob("**/*.jsonl"))
     except OSError:
         return results
 
+    repo_paths = normalize_repo_paths(repo_root) if repo_root is not None else set()
     for jsonl_path in paths:
+        if repo_paths:
+            try:
+                sample_events = parse_claude_stream_jsonl(
+                    jsonl_path.read_text(encoding="utf-8", errors="replace")[:8192]
+                )
+                explicit_cwds = {
+                    str(ev["cwd"]).rstrip("/")
+                    for ev in sample_events
+                    if isinstance(ev.get("cwd"), str) and str(ev["cwd"]).strip()
+                }
+                if explicit_cwds and not (explicit_cwds & repo_paths):
+                    continue
+            except OSError:
+                continue
         telemetry = parse_claude_session_file(jsonl_path, slug_map=slug_map)
         if telemetry is not None:
             results.append(telemetry)
@@ -1265,8 +1337,10 @@ def parse_codex_session_file(
 def discover_codex_sessions(
     codex_sessions_dir: Path = DEFAULT_CODEX_SESSIONS_DIR,
     slug_map: Mapping[str, str] | None = None,
+    *,
+    repo_root: Path | None = None,
 ) -> list[SessionTelemetry]:
-    """Discover and parse all Codex `rollout-*.jsonl` files under `~/.codex/sessions`."""
+    """Discover and parse Codex `rollout-*.jsonl` files under `~/.codex/sessions`."""
     results: list[SessionTelemetry] = []
     try:
         if not codex_sessions_dir.is_dir():
@@ -1274,6 +1348,7 @@ def discover_codex_sessions(
     except OSError:
         return results
 
+    repo_paths = normalize_repo_paths(repo_root) if repo_root is not None else set()
     seen_paths: set[Path] = set()
     for pattern in ("**/rollout-*.jsonl", "**/*.jsonl"):
         try:
@@ -1288,6 +1363,27 @@ def discover_codex_sessions(
             if resolved in seen_paths:
                 continue
             seen_paths.add(resolved)
+            if repo_paths:
+                try:
+                    head_events = parse_codex_jsonl(
+                        jsonl_path.read_text(encoding="utf-8", errors="replace")[:8192]
+                    )
+                    explicit_cwds: set[str] = set()
+                    for ev in head_events:
+                        for cwd_src in (
+                            ev,
+                            ev.get("payload") if isinstance(ev.get("payload"), dict) else {},
+                        ):
+                            if isinstance(cwd_src, dict) and isinstance(cwd_src.get("cwd"), str):
+                                c_str = str(cwd_src["cwd"]).strip().rstrip("/")
+                                if c_str:
+                                    explicit_cwds.add(c_str)
+                    if explicit_cwds and not (explicit_cwds & repo_paths):
+                        continue
+                    if not explicit_cwds and codex_sessions_dir == DEFAULT_CODEX_SESSIONS_DIR:
+                        continue
+                except OSError:
+                    continue
             telemetry = parse_codex_session_file(jsonl_path, slug_map=slug_map)
             if telemetry is not None:
                 results.append(telemetry)
@@ -1427,24 +1523,89 @@ def collect_multi_agent_telemetry(
     )
 
     by_key: dict[tuple[str, str], SessionTelemetry] = {}
+    repo_paths = normalize_repo_paths(root)
+    is_orchestack = _is_orchestack_repo(root)
 
-    # 1. Antigravity sessions
+    # 1. Antigravity sessions (scoped to `root` via DB workspace_uris and transcript paths)
+    summary_db_list = (
+        list(agy_summaries_dbs)
+        if agy_summaries_dbs is not None
+        else [CLI_SUMMARIES_DB, IDE_SUMMARIES_DB]
+    )
+    merged_db_records: dict[str, dict[str, Any]] = {}
+    merged_excluded_ids: set[str] = set()
+    any_db_has_ws = False
+    for sdb in summary_db_list:
+        recs, excl, has_ws = _load_db_conversation_records(sdb)
+        merged_db_records.update(recs)
+        merged_excluded_ids.update(excl)
+        if has_ws:
+            any_db_has_ws = True
+
     db_titles = load_antigravity_titles(agy_summaries_dbs)
-    raw_agy = discover_antigravity_sessions(cli_brain_dir=cli_bdir, ide_brain_dir=ide_bdir)
+    raw_agy = discover_antigravity_sessions(
+        cli_brain_dir=cli_bdir,
+        ide_brain_dir=ide_bdir,
+        repo_root=root,
+    )
     for conv_id, files in raw_agy.items():
-        parsed = parse_antigravity_transcript(conv_id, files, slug_map, db_titles)
+        if conv_id in merged_excluded_ids:
+            continue
+        if conv_id in FOUNDATIONAL_SESSIONS:
+            if not is_orchestack:
+                continue
+        else:
+            rec = merged_db_records.get(conv_id)
+            ws_match = workspace_uris_match_repo(
+                rec.get("workspace_uris") if rec else None,
+                repo_paths,
+            )
+            if ws_match is False:
+                continue
+            if ws_match is None:
+                t_file_cand = files.get("full") or files.get("compact")
+                t_repo_match: bool | None = None
+                disc_prompts: set[str] = set()
+                if isinstance(t_file_cand, Path):
+                    conv_dir = t_file_cand.parent.parent.parent
+                    t_repo_match, _, disc_prompts = _inspect_transcript_affinity(
+                        conv_dir, repo_paths
+                    )
+                if t_repo_match is False:
+                    continue
+                if t_repo_match is None and (
+                    any_db_has_ws or cli_bdir == CLI_BRAIN_DIR or ide_bdir == IDE_BRAIN_DIR
+                ):
+                    known_slugs = set(slug_map.values())
+                    if not (
+                        disc_prompts and any(Path(dp).stem in known_slugs for dp in disc_prompts)
+                    ):
+                        continue
+
+        parsed = parse_antigravity_transcript(
+            conv_id,
+            files,
+            slug_map,
+            db_titles,
+            repo_root=root,
+        )
         if parsed is not None:
             by_key[("agy", parsed.session_id)] = parsed
 
     # 2. Claude Code sessions
-    for claude_sess in discover_claude_sessions(c_dir, slug_map=slug_map):
+    for claude_sess in discover_claude_sessions(c_dir, slug_map=slug_map, repo_root=root):
         by_key[("claude", claude_sess.session_id)] = claude_sess
 
     # 3. Codex sessions
-    for codex_sess in discover_codex_sessions(x_dir, slug_map=slug_map):
+    for codex_sess in discover_codex_sessions(x_dir, slug_map=slug_map, repo_root=root):
         by_key[("codex", codex_sess.session_id)] = codex_sess
 
     # 4. Daemon logs (.daemon/logs/ and logs/)
+    live_prompts_with_transcript = {
+        s.prompt_num
+        for s in by_key.values()
+        if s.prompt_num and not s.session_id.startswith("metrics-")
+    }
     seen_log_files: set[Path] = set()
     for ldir in log_dirs:
         if not ldir.is_dir():
@@ -1459,6 +1620,11 @@ def collect_multi_agent_telemetry(
                 continue
             seen_log_files.add(resolved_cand)
             for item in parse_daemon_log_file(candidate, slug_map=slug_map):
+                if (
+                    item.session_id.startswith("metrics-")
+                    and item.prompt_num in live_prompts_with_transcript
+                ):
+                    continue
                 key = (item.backend, item.session_id)
                 if key not in by_key:
                     by_key[key] = item
@@ -2240,8 +2406,10 @@ def render_implementation_stats_markdown(
         live_tokens = sum(s.total_tokens for s in sessions)
         live_cost = sum(s.estimated_cost_usd for s in sessions)
         has_live = bool(sessions) and (live_dur > 0 or live_tokens > 0 or live_cost > 0)
-        has_existing = ex is not None and (
-            ex.duration_seconds > 0 or ex.total_tokens > 0 or ex.estimated_cost_usd > 0
+        has_existing = (
+            ex is not None
+            and (repo_root is None or not implemented_pnums or pnum in implemented_pnums)
+            and (ex.duration_seconds > 0 or ex.total_tokens > 0 or ex.estimated_cost_usd > 0)
         )
 
         if (
@@ -2377,6 +2545,7 @@ def update_implementation_stats(
     report: (
         TelemetryReport | Sequence[SessionTelemetry | Mapping[str, Any]] | Mapping[str, Any] | None
     ) = None,
+    reset_existing: bool = False,
     agy_cli_brain_dir: Path | None = None,
     agy_ide_brain_dir: Path | None = None,
     agy_summaries_dbs: Sequence[Path] | None = None,
@@ -2391,11 +2560,12 @@ def update_implementation_stats(
     )
 
     existing: dict[str, PhaseImplementationStats] = {}
-    default_stats_path = root / "docs" / "IMPLEMENTATION_STATS.md"
-    if default_stats_path.is_file():
-        existing.update(parse_existing_implementation_stats(default_stats_path))
-    if target_path.is_file() and target_path.resolve() != default_stats_path.resolve():
-        existing.update(parse_existing_implementation_stats(target_path))
+    if not reset_existing:
+        default_stats_path = root / "docs" / "IMPLEMENTATION_STATS.md"
+        if default_stats_path.is_file():
+            existing.update(parse_existing_implementation_stats(default_stats_path))
+        if target_path.is_file() and target_path.resolve() != default_stats_path.resolve():
+            existing.update(parse_existing_implementation_stats(target_path))
 
     slug_map = build_canonical_slug_map(root)
 

@@ -16,6 +16,7 @@ import sqlite3
 import subprocess
 import time
 import urllib.parse
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -79,35 +80,54 @@ NETWORK_AND_TRANSIENT_PATTERNS: list[tuple[str, str]] = [
 
 def build_safe_baseline_allow(
     repo_root: Path,
-    alt_repo_root: Path = ALT_REPO_ROOT,
+    alt_repo_root: Path | None = ALT_REPO_ROOT,
 ) -> list[str]:
     """Build granular, least-privilege baseline allowlist rules scoped to `repo_root`."""
-    return [
+    rules = [
         f"write_file({repo_root})",
         f"write_file({repo_root}/)",
         f"write_file({repo_root.resolve()})",
         f"write_file({repo_root.resolve()}/)",
-        f"write_file({alt_repo_root})",
-        f"write_file({alt_repo_root}/)",
-        f"write_file({repo_root}/.git)",
-        f"write_file({repo_root}/.git/)",
-        f"write_file({repo_root.resolve()}/.git)",
-        f"write_file({repo_root.resolve()}/.git/)",
-        f"write_file({alt_repo_root}/.git)",
-        f"write_file({alt_repo_root}/.git/)",
-        "command(git)",
-        "command(git *)",
-        "command(uv)",
-        "command(uv *)",
-        "command(make)",
-        "command(make *)",
-        "command(bth)",
-        "command(bth *)",
-        "command(grep)",
-        "command(grep *)",
-        "unsandboxed(uv)",
-        "unsandboxed(uv *)",
     ]
+    if alt_repo_root is not None:
+        rules.extend(
+            [
+                f"write_file({alt_repo_root})",
+                f"write_file({alt_repo_root}/)",
+            ]
+        )
+    rules.extend(
+        [
+            f"write_file({repo_root}/.git)",
+            f"write_file({repo_root}/.git/)",
+            f"write_file({repo_root.resolve()}/.git)",
+            f"write_file({repo_root.resolve()}/.git/)",
+        ]
+    )
+    if alt_repo_root is not None:
+        rules.extend(
+            [
+                f"write_file({alt_repo_root}/.git)",
+                f"write_file({alt_repo_root}/.git/)",
+            ]
+        )
+    rules.extend(
+        [
+            "command(git)",
+            "command(git *)",
+            "command(uv)",
+            "command(uv *)",
+            "command(make)",
+            "command(make *)",
+            "command(bth)",
+            "command(bth *)",
+            "command(grep)",
+            "command(grep *)",
+            "unsandboxed(uv)",
+            "unsandboxed(uv *)",
+        ]
+    )
+    return rules
 
 
 def build_default_deny() -> list[str]:
@@ -180,6 +200,11 @@ def _normalize_db_timestamp(raw_ts: Any) -> float | None:
     return None
 
 
+_REPO_MARKER_RE = re.compile(r"\[Repository:\s*([^\]]+)\]")
+_PROMPT_PATH_RE = re.compile(r"prompts/(?:queued|implemented)/([0-9]{4}-[A-Za-z0-9_-]+(?:\.md)?)")
+_EPHEMERAL_PATH_PREFIXES = ("/tmp/", "/private/tmp/", "/var/", "/private/var/")
+
+
 def _get_conversation_mtime(conv_dir: Path) -> float:
     """Return the most recent modification time for a conversation directory and its transcripts."""
     mtime = conv_dir.stat().st_mtime
@@ -192,31 +217,646 @@ def _get_conversation_mtime(conv_dir: Path) -> float:
     return mtime
 
 
+def normalize_repo_paths(repo_root: Path) -> set[str]:
+    """Return canonical string representations of `repo_root` and its resolved path."""
+    paths: set[str] = set()
+    raw = str(repo_root).rstrip("/")
+    if raw:
+        paths.add(raw)
+    with contextlib.suppress(OSError):
+        resolved = str(repo_root.resolve()).rstrip("/")
+        if resolved:
+            paths.add(resolved)
+    return paths
+
+
+def workspace_uris_match_repo(workspace_uris_raw: Any, repo_paths: set[str]) -> bool | None:
+    """Check whether `workspace_uris` from `conversation_summaries.db` matches `repo_paths`.
+
+    Returns `True` on match, `False` when `workspace_uris` explicitly names a different
+    workspace, or `None` when `workspace_uris_raw` is empty/unparseable.
+    """
+    if not workspace_uris_raw or not repo_paths:
+        return None
+
+    uris: list[str] = []
+    if isinstance(workspace_uris_raw, str):
+        stripped = workspace_uris_raw.strip()
+        if not stripped:
+            return None
+        if stripped.startswith("["):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, list):
+                    uris = [str(u).strip() for u in parsed if str(u).strip()]
+            except Exception:
+                uris = [stripped]
+        else:
+            uris = [stripped]
+    elif isinstance(workspace_uris_raw, (list, tuple, set)):
+        uris = [str(u).strip() for u in workspace_uris_raw if str(u).strip()]
+
+    if not uris:
+        return None
+
+    normalized_uris: list[str] = []
+    for uri in uris:
+        if uri.startswith("file://"):
+            parsed_url = urllib.parse.urlparse(uri)
+            fs_path = urllib.parse.unquote(parsed_url.path).rstrip("/")
+        else:
+            fs_path = uri.rstrip("/")
+        if fs_path:
+            normalized_uris.append(fs_path)
+            with contextlib.suppress(OSError):
+                resolved_fs = str(Path(fs_path).resolve()).rstrip("/")
+                if resolved_fs and resolved_fs not in normalized_uris:
+                    normalized_uris.append(resolved_fs)
+
+    if not normalized_uris:
+        return None
+
+    return any(candidate in repo_paths for candidate in normalized_uris)
+
+
+def _load_db_conversation_records(
+    summaries_db: Path,
+) -> tuple[dict[str, dict[str, Any]], set[str], bool]:
+    """Load top-level conversation metadata from `summaries_db`.
+
+    Returns `(records_by_conv_id, excluded_conv_ids, has_workspace_metadata)`.
+    Subagent (`nesting_depth > 0` or `parent_conversation_id != ''`) and killed
+    conversations are placed in `excluded_conv_ids` so `brain/` fallbacks skip them too.
+    """
+    records: dict[str, dict[str, Any]] = {}
+    excluded: set[str] = set()
+    has_workspace_metadata = False
+
+    if not summaries_db.is_file():
+        return records, excluded, False
+
+    try:
+        with (
+            contextlib.closing(sqlite3.connect(summaries_db)) as con,
+            contextlib.closing(con.cursor()) as cur,
+        ):
+            col_rows = cur.execute("PRAGMA table_info(conversation_summaries)").fetchall()
+            if not col_rows:
+                return records, excluded, False
+            available_cols = {str(r[1]) for r in col_rows}
+            if "conversation_id" not in available_cols:
+                return records, excluded, False
+
+            wanted_cols = [
+                c
+                for c in (
+                    "conversation_id",
+                    "last_modified_time",
+                    "workspace_uris",
+                    "parent_conversation_id",
+                    "nesting_depth",
+                    "killed",
+                    "preview",
+                    "title",
+                )
+                if c in available_cols
+            ]
+            order_clause = (
+                " ORDER BY last_modified_time DESC"
+                if "last_modified_time" in available_cols
+                else ""
+            )
+            query = f"SELECT {', '.join(wanted_cols)} FROM conversation_summaries{order_clause}"
+            rows = cur.execute(query).fetchall()
+
+        for row in rows:
+            row_map = dict(zip(wanted_cols, row, strict=False))
+            cid = str(row_map.get("conversation_id") or "").strip()
+            if not cid:
+                continue
+
+            parent_id = str(row_map.get("parent_conversation_id") or "").strip()
+            nesting = row_map.get("nesting_depth")
+            killed = row_map.get("killed")
+            is_subagent = bool(parent_id) or (
+                isinstance(nesting, (int, float)) and int(nesting) > 0
+            )
+            is_killed = isinstance(killed, (int, float)) and int(killed) != 0
+            if is_subagent or is_killed:
+                excluded.add(cid)
+                continue
+
+            ws_raw = row_map.get("workspace_uris")
+            if isinstance(ws_raw, str) and ws_raw.strip() and ws_raw.strip() != "[]":
+                has_workspace_metadata = True
+
+            records[cid] = {
+                "mtime": _normalize_db_timestamp(row_map.get("last_modified_time")),
+                "workspace_uris": ws_raw,
+                "preview": str(row_map.get("preview") or ""),
+                "title": str(row_map.get("title") or ""),
+            }
+    except Exception:
+        pass
+
+    return records, excluded, has_workspace_metadata
+
+
+def _read_sampled_transcript_lines(
+    conv_dir: Path, head_limit: int = 40, tail_limit: int = 20
+) -> list[str]:
+    """Read initial and tail JSONL lines from a transcript without loading huge files."""
+    logs_dir = conv_dir / ".system_generated" / "logs"
+    target_file: Path | None = None
+    for name in ("transcript_full.jsonl", "transcript.jsonl"):
+        cand = logs_dir / name
+        if cand.is_file():
+            target_file = cand
+            break
+    if target_file is None:
+        return []
+
+    sampled: list[str] = []
+    try:
+        with target_file.open("rb") as f:
+            for _ in range(head_limit):
+                raw = f.readline()
+                if not raw:
+                    break
+                decoded = raw.decode("utf-8", errors="ignore").strip()
+                if decoded:
+                    sampled.append(decoded)
+
+            f.seek(0, 2)
+            size = f.tell()
+            if size > 0:
+                seek_pos = max(0, size - 16384)
+                f.seek(seek_pos)
+                tail_chunk = f.read().decode("utf-8", errors="ignore")
+                tail_lines = [ln.strip() for ln in tail_chunk.splitlines() if ln.strip()]
+                for ln in tail_lines[-tail_limit:]:
+                    if ln not in sampled:
+                        sampled.append(ln)
+    except OSError:
+        return []
+    return sampled
+
+
+def _inspect_transcript_affinity(
+    conv_dir: Path,
+    repo_paths: set[str],
+    *,
+    prompt_name: str | None = None,
+) -> tuple[bool | None, bool | None, set[str]]:
+    """Inspect transcript steps for repository and prompt affinity.
+
+    Returns `(repo_match, prompt_match, discovered_prompt_names)`.
+    """
+    lines = _read_sampled_transcript_lines(conv_dir)
+    if not lines:
+        return None, None, set()
+
+    repo_match: bool | None = None
+    saw_foreign_workspace_path = False
+    discovered_prompts: set[str] = set()
+    user_chunks: list[str] = []
+
+    for line in lines:
+        try:
+            data = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+
+        step_type = str(data.get("type") or "")
+        source = str(data.get("source") or "")
+        content = str(data.get("content") or "")
+        if step_type == "USER_INPUT" or source.startswith("USER"):
+            user_chunks.append(content)
+            m_repo = _REPO_MARKER_RE.search(content)
+            if m_repo:
+                marker_raw = m_repo.group(1).strip().rstrip("/")
+                marker_candidates = {marker_raw}
+                with contextlib.suppress(OSError):
+                    marker_candidates.add(str(Path(marker_raw).resolve()).rstrip("/"))
+                if marker_candidates & repo_paths:
+                    repo_match = True
+                elif repo_match is not True:
+                    repo_match = False
+
+            for m_prompt in _PROMPT_PATH_RE.finditer(content):
+                pname = m_prompt.group(1).strip()
+                if pname:
+                    discovered_prompts.add(pname if pname.endswith(".md") else f"{pname}.md")
+
+        for tc in data.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            raw_fn = tc.get("function")
+            fn: dict[str, Any] = raw_fn if isinstance(raw_fn, dict) else {}
+            raw_args: Any = fn.get("arguments") or tc.get("args") or {}
+            if isinstance(raw_args, str):
+                with contextlib.suppress(Exception):
+                    raw_args = json.loads(raw_args)
+            if not isinstance(raw_args, dict):
+                continue
+            for key in ("Path", "TargetFile", "AbsolutePath", "DirectoryPath", "path", "cwd"):
+                val = raw_args.get(key)
+                if not isinstance(val, str) or not val.strip():
+                    continue
+                cleaned = val.strip().strip('"').rstrip("/")
+                if not cleaned.startswith("/"):
+                    continue
+                if any(cleaned == rp or cleaned.startswith(f"{rp}/") for rp in repo_paths):
+                    repo_match = True
+                elif (
+                    not cleaned.startswith(_EPHEMERAL_PATH_PREFIXES) and "/.gemini/" not in cleaned
+                ):
+                    saw_foreign_workspace_path = True
+
+    if repo_match is None and saw_foreign_workspace_path:
+        repo_match = False
+
+    prompt_match: bool | None = None
+    if prompt_name:
+        norm_prompt = Path(prompt_name).name
+        prompt_stem = Path(prompt_name).stem
+        combined_user = "\n".join(user_chunks)
+        if (
+            norm_prompt in discovered_prompts
+            or norm_prompt in combined_user
+            or prompt_stem in combined_user
+        ):
+            prompt_match = True
+        elif discovered_prompts:
+            prompt_match = False
+
+    return repo_match, prompt_match, discovered_prompts
+
+
+def conversation_belongs_to_repo(
+    conv_id: str,
+    repo_root: Path,
+    *,
+    brain_dir: Path | None = None,
+    summaries_db: Path | None = None,
+    db_records: Mapping[str, dict[str, Any]] | None = None,
+    excluded_ids: set[str] | None = None,
+    has_workspace_metadata: bool | None = None,
+    prompt_name: str | None = None,
+) -> bool:
+    """Return `True` if `conv_id` belongs to `repo_root` (or neutral synthetic test fixture)."""
+    if excluded_ids and conv_id in excluded_ids:
+        return False
+
+    resolved_brain_dir = CLI_BRAIN_DIR if brain_dir is None else brain_dir
+    resolved_summaries_db = CLI_SUMMARIES_DB if summaries_db is None else summaries_db
+    repo_paths = normalize_repo_paths(repo_root)
+
+    if db_records is None or has_workspace_metadata is None:
+        loaded_records, loaded_excluded, loaded_has_ws = _load_db_conversation_records(
+            resolved_summaries_db
+        )
+        if excluded_ids is None and conv_id in loaded_excluded:
+            return False
+        effective_records: Mapping[str, dict[str, Any]] = (
+            loaded_records if db_records is None else db_records
+        )
+        effective_has_ws = (
+            loaded_has_ws if has_workspace_metadata is None else has_workspace_metadata
+        )
+    else:
+        effective_records = db_records
+        effective_has_ws = has_workspace_metadata
+
+    rec = effective_records.get(conv_id)
+    ws_match = workspace_uris_match_repo(rec.get("workspace_uris") if rec else None, repo_paths)
+    if ws_match is False:
+        return False
+
+    conv_dir = resolved_brain_dir / conv_id
+    t_repo_match: bool | None = None
+    t_prompt_match: bool | None = None
+    if conv_dir.is_dir():
+        t_repo_match, t_prompt_match, _ = _inspect_transcript_affinity(
+            conv_dir, repo_paths, prompt_name=prompt_name
+        )
+        if t_repo_match is False:
+            return False
+
+    if prompt_name and t_prompt_match is False:
+        return False
+
+    if ws_match is True or t_repo_match is True:
+        return True
+
+    # Neither DB workspace_uris nor transcript paths explicitly identified a repo yet.
+    # In real multi-repo environments (where summaries_db carries workspace_uris or other
+    # brain dirs carry explicit repo markers), reject unverified conversations unless
+    # USER_INPUT explicitly matched this repo's prompt_name.
+    if effective_has_ws:
+        return bool(prompt_name and t_prompt_match is True)
+
+    if resolved_brain_dir.is_dir():
+        with contextlib.suppress(OSError):
+            for other_dir in resolved_brain_dir.iterdir():
+                if (
+                    not other_dir.is_dir()
+                    or other_dir.name.startswith(".")
+                    or other_dir.name == conv_id
+                ):
+                    continue
+                other_match, _, _ = _inspect_transcript_affinity(other_dir, repo_paths)
+                if other_match is not None:
+                    return bool(prompt_name and t_prompt_match is True)
+
+    return True
+
+
+def load_repo_session_state(session_state_file: Path) -> dict[str, Any]:
+    """Load persisted per-repo Antigravity session mapping from `.daemon/session_state.json`."""
+    if not session_state_file.is_file():
+        return {"active_session_id": None, "sessions_by_prompt": {}}
+    try:
+        raw = json.loads(session_state_file.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            sessions = raw.get("sessions_by_prompt")
+            return {
+                "active_session_id": raw.get("active_session_id"),
+                "sessions_by_prompt": dict(sessions) if isinstance(sessions, dict) else {},
+            }
+    except Exception:
+        pass
+    return {"active_session_id": None, "sessions_by_prompt": {}}
+
+
+def save_repo_session_id(
+    session_state_file: Path,
+    *,
+    repo_root: Path,
+    conv_id: str,
+    prompt_name: str | None = None,
+) -> None:
+    """Persist `conv_id` for `repo_root` (and optional `prompt_name`) in `session_state_file`."""
+    if not conv_id or not conv_id.strip():
+        return
+    clean_id = conv_id.strip()
+    state = load_repo_session_state(session_state_file)
+    state["repo_root"] = str(repo_root.resolve())
+    state["active_session_id"] = clean_id
+    sessions_by_prompt: dict[str, Any] = state.setdefault("sessions_by_prompt", {})
+    now_iso = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if prompt_name:
+        stem = Path(prompt_name).stem
+        sessions_by_prompt[stem] = {
+            "conversation_id": clean_id,
+            "prompt_name": Path(prompt_name).name,
+            "repo_root": str(repo_root.resolve()),
+            "updated_at": now_iso,
+        }
+    try:
+        session_state_file.parent.mkdir(parents=True, exist_ok=True)
+        session_state_file.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:
+        logger.debug("Could not persist session state to %s: %s", session_state_file, exc)
+
+
+def recover_all_repo_sessions(
+    repo_root: Path,
+    *,
+    session_state_file: Path | None = None,
+    brain_dir: Path | None = None,
+    summaries_db: Path | None = None,
+) -> dict[str, str]:
+    """Recover all prompt-to-conversation mappings for `repo_root` from CLI storage."""
+    resolved_brain_dir = CLI_BRAIN_DIR if brain_dir is None else brain_dir
+    resolved_summaries_db = CLI_SUMMARIES_DB if summaries_db is None else summaries_db
+    repo_paths = normalize_repo_paths(repo_root)
+    db_records, excluded_ids, has_ws = _load_db_conversation_records(resolved_summaries_db)
+
+    # Build canonical prompt stem lookup for repo_root
+    known_stems_by_num: dict[str, str] = {}
+    for sub in ("implemented", "queued"):
+        pdir = repo_root / "prompts" / sub
+        if pdir.is_dir():
+            with contextlib.suppress(OSError):
+                for f in sorted(pdir.glob("*.md")):
+                    m = re.match(r"^(\d{4})-", f.stem)
+                    if m:
+                        known_stems_by_num[m.group(1)] = f.stem
+
+    candidate_ids: list[tuple[str, float]] = []
+    seen_ids: set[str] = set()
+    for cid, rec in db_records.items():
+        seen_ids.add(cid)
+        if not conversation_belongs_to_repo(
+            cid,
+            repo_root,
+            brain_dir=resolved_brain_dir,
+            summaries_db=resolved_summaries_db,
+            db_records=db_records,
+            excluded_ids=excluded_ids,
+            has_workspace_metadata=has_ws,
+        ):
+            continue
+        mtime = float(rec.get("mtime") or 0.0)
+        cdir = resolved_brain_dir / cid
+        if cdir.is_dir():
+            with contextlib.suppress(OSError):
+                mtime = max(mtime, _get_conversation_mtime(cdir))
+        candidate_ids.append((cid, mtime))
+
+    if resolved_brain_dir.is_dir():
+        with contextlib.suppress(OSError):
+            for cdir in resolved_brain_dir.iterdir():
+                if not cdir.is_dir() or cdir.name.startswith(".") or cdir.name in seen_ids:
+                    continue
+                if not conversation_belongs_to_repo(
+                    cdir.name,
+                    repo_root,
+                    brain_dir=resolved_brain_dir,
+                    summaries_db=resolved_summaries_db,
+                    db_records=db_records,
+                    excluded_ids=excluded_ids,
+                    has_workspace_metadata=has_ws,
+                ):
+                    continue
+                candidate_ids.append((cdir.name, _get_conversation_mtime(cdir)))
+
+    candidate_ids.sort(key=lambda item: item[1], reverse=True)
+    recovered: dict[str, str] = {}
+    latest_conv_id = candidate_ids[0][0] if candidate_ids else None
+
+    for cid, _mtime in candidate_ids:
+        rec = db_records.get(cid, {})
+        preview = f"{rec.get('preview', '')} {rec.get('title', '')}"
+        stems_found: list[str] = []
+        for m_path in _PROMPT_PATH_RE.finditer(preview):
+            stems_found.append(Path(m_path.group(1)).stem)
+        if not stems_found:
+            m_Bare = re.search(r"\b(\d{4}-[A-Za-z0-9_-]+)\.md\b", preview)
+            if m_Bare:
+                stems_found.append(Path(m_Bare.group(0)).stem)
+        cdir = resolved_brain_dir / cid
+        if not stems_found and cdir.is_dir():
+            _, _, disc_prompts = _inspect_transcript_affinity(cdir, repo_paths)
+            for dp in sorted(disc_prompts):
+                stems_found.append(Path(dp).stem)
+        if not stems_found:
+            m_num = re.search(r"Prompt\s+(\d{4})\b", preview, re.IGNORECASE)
+            if m_num and m_num.group(1) in known_stems_by_num:
+                stems_found.append(known_stems_by_num[m_num.group(1)])
+
+        for stem in stems_found:
+            # Newest conversation for a given prompt stem wins
+            recovered.setdefault(stem, cid)
+
+    if session_state_file is not None and (recovered or latest_conv_id):
+        state = load_repo_session_state(session_state_file)
+        state["repo_root"] = str(repo_root.resolve())
+        if latest_conv_id and not state.get("active_session_id"):
+            state["active_session_id"] = latest_conv_id
+        elif latest_conv_id:
+            # Verify existing active_session_id still belongs to this repo
+            existing_active = str(state.get("active_session_id") or "")
+            if not existing_active or not conversation_belongs_to_repo(
+                existing_active,
+                repo_root,
+                brain_dir=resolved_brain_dir,
+                summaries_db=resolved_summaries_db,
+                db_records=db_records,
+                excluded_ids=excluded_ids,
+                has_workspace_metadata=has_ws,
+            ):
+                state["active_session_id"] = latest_conv_id
+        sessions_map: dict[str, Any] = state.setdefault("sessions_by_prompt", {})
+        now_iso = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for stem, cid in recovered.items():
+            sessions_map.setdefault(
+                stem,
+                {
+                    "conversation_id": cid,
+                    "prompt_name": f"{stem}.md",
+                    "repo_root": str(repo_root.resolve()),
+                    "updated_at": now_iso,
+                },
+            )
+        with contextlib.suppress(OSError):
+            session_state_file.parent.mkdir(parents=True, exist_ok=True)
+            session_state_file.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+
+    return recovered
+
+
+def recover_repo_conversation_id(
+    repo_root: Path,
+    *,
+    prompt_name: str | None = None,
+    session_state_file: Path | None = None,
+    brain_dir: Path | None = None,
+    summaries_db: Path | None = None,
+) -> str | None:
+    """Resolve the exact conversation ID for `repo_root` (and optional `prompt_name`)."""
+    resolved_brain_dir = CLI_BRAIN_DIR if brain_dir is None else brain_dir
+    resolved_summaries_db = CLI_SUMMARIES_DB if summaries_db is None else summaries_db
+    db_records, excluded_ids, has_ws = _load_db_conversation_records(resolved_summaries_db)
+
+    if session_state_file is not None and session_state_file.is_file():
+        state = load_repo_session_state(session_state_file)
+        sessions_by_prompt = state.get("sessions_by_prompt", {})
+        stored_id: str | None = None
+        if prompt_name:
+            entry = sessions_by_prompt.get(Path(prompt_name).stem)
+            if isinstance(entry, dict):
+                raw_cid = entry.get("conversation_id")
+                if isinstance(raw_cid, str) and raw_cid.strip():
+                    stored_id = raw_cid.strip()
+        else:
+            raw_active = state.get("active_session_id")
+            if isinstance(raw_active, str) and raw_active.strip():
+                stored_id = raw_active.strip()
+
+        if stored_id and conversation_belongs_to_repo(
+            stored_id,
+            repo_root,
+            brain_dir=resolved_brain_dir,
+            summaries_db=resolved_summaries_db,
+            db_records=db_records,
+            excluded_ids=excluded_ids,
+            has_workspace_metadata=has_ws,
+        ):
+            return stored_id
+
+    recovered_map = recover_all_repo_sessions(
+        repo_root,
+        session_state_file=session_state_file,
+        brain_dir=resolved_brain_dir,
+        summaries_db=resolved_summaries_db,
+    )
+    if prompt_name:
+        stem = Path(prompt_name).stem
+        matched = recovered_map.get(stem)
+        if matched and session_state_file is not None:
+            save_repo_session_id(
+                session_state_file,
+                repo_root=repo_root,
+                conv_id=matched,
+                prompt_name=prompt_name,
+            )
+        return matched
+
+    return get_latest_conversation_id(
+        brain_dir=resolved_brain_dir,
+        summaries_db=resolved_summaries_db,
+        repo_root=repo_root,
+    )
+
+
 def get_latest_conversation_id(
     since_timestamp: float = 0.0,
     *,
     brain_dir: Path | None = None,
     summaries_db: Path | None = None,
+    repo_root: Path | None = None,
+    prompt_name: str | None = None,
 ) -> str | None:
     """Find the latest CLI conversation ID from `summaries_db` or `brain_dir`."""
     resolved_brain_dir = CLI_BRAIN_DIR if brain_dir is None else brain_dir
     resolved_summaries_db = CLI_SUMMARIES_DB if summaries_db is None else summaries_db
 
+    db_records, excluded_ids, has_ws = _load_db_conversation_records(resolved_summaries_db)
+
+    def _matches_scope(cid: str) -> bool:
+        if cid in excluded_ids:
+            return False
+        if repo_root is None:
+            return True
+        return conversation_belongs_to_repo(
+            cid,
+            repo_root,
+            brain_dir=resolved_brain_dir,
+            summaries_db=resolved_summaries_db,
+            db_records=db_records,
+            excluded_ids=excluded_ids,
+            has_workspace_metadata=has_ws,
+            prompt_name=prompt_name,
+        )
+
     db_conv_id: str | None = None
     db_mtime: float | None = None
-    if resolved_summaries_db.exists():
-        try:
-            with contextlib.closing(sqlite3.connect(resolved_summaries_db)) as con:
-                with contextlib.closing(con.cursor()) as cur:
-                    row = cur.execute(
-                        "SELECT conversation_id, last_modified_time FROM conversation_summaries "
-                        "ORDER BY last_modified_time DESC LIMIT 1"
-                    ).fetchone()
-                if row:
-                    db_conv_id = str(row[0])
-                    db_mtime = _normalize_db_timestamp(row[1])
-        except Exception:
-            pass
+    for cid, rec in db_records.items():
+        if not _matches_scope(cid):
+            continue
+        cand_mtime = rec.get("mtime")
+        if db_conv_id is None or (
+            cand_mtime is not None and (db_mtime is None or cand_mtime > db_mtime)
+        ):
+            db_conv_id = cid
+            db_mtime = cand_mtime
+            if repo_root is None:
+                # Preserve exact ORDER BY last_modified_time DESC LIMIT 1 semantics
+                break
 
     brain_conv_id: str | None = None
     brain_mtime: float = 0.0
@@ -227,15 +867,16 @@ def get_latest_conversation_id(
                 d for d in resolved_brain_dir.iterdir() if d.is_dir() and not d.name.startswith(".")
             ]
             if conv_dirs:
-                dir_mtimes = {d.name: _get_conversation_mtime(d) for d in conv_dirs}
-                if db_conv_id and db_conv_id in dir_mtimes:
-                    db_conv_brain_mtime = dir_mtimes[db_conv_id]
+                all_dir_mtimes = {d.name: _get_conversation_mtime(d) for d in conv_dirs}
+                if db_conv_id and db_conv_id in all_dir_mtimes:
+                    db_conv_brain_mtime = all_dir_mtimes[db_conv_id]
+                scoped_mtimes = {k: v for k, v in all_dir_mtimes.items() if _matches_scope(k)}
                 if since_timestamp > 0:
-                    dir_mtimes = {
-                        k: v for k, v in dir_mtimes.items() if v >= (since_timestamp - 2.0)
+                    scoped_mtimes = {
+                        k: v for k, v in scoped_mtimes.items() if v >= (since_timestamp - 2.0)
                     }
-                if dir_mtimes:
-                    brain_conv_id, brain_mtime = max(dir_mtimes.items(), key=lambda kv: kv[1])
+                if scoped_mtimes:
+                    brain_conv_id, brain_mtime = max(scoped_mtimes.items(), key=lambda kv: kv[1])
     except Exception:
         pass
 
@@ -260,11 +901,52 @@ def get_latest_conversation_id(
     return db_conv_id or brain_conv_id
 
 
+def _iter_scoped_transcript_files(
+    resolved_brain_dir: Path,
+    *,
+    pattern: str,
+    repo_root: Path | None = None,
+    summaries_db: Path | None = None,
+) -> list[Path]:
+    """Return transcript files in `resolved_brain_dir` newest-first and scoped to `repo_root`."""
+    if not resolved_brain_dir.is_dir():
+        return []
+    try:
+        candidates = sorted(
+            resolved_brain_dir.glob(pattern),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return []
+    if repo_root is None:
+        return candidates
+
+    resolved_summaries_db = CLI_SUMMARIES_DB if summaries_db is None else summaries_db
+    db_records, excluded_ids, has_ws = _load_db_conversation_records(resolved_summaries_db)
+    filtered: list[Path] = []
+    for p in candidates:
+        cid = p.parent.parent.parent.name
+        if conversation_belongs_to_repo(
+            cid,
+            repo_root,
+            brain_dir=resolved_brain_dir,
+            summaries_db=resolved_summaries_db,
+            db_records=db_records,
+            excluded_ids=excluded_ids,
+            has_workspace_metadata=has_ws,
+        ):
+            filtered.append(p)
+    return filtered
+
+
 def get_session_transcript_status(
     conv_id: str | None,
     since_timestamp: float = 0.0,
     *,
     brain_dir: Path | None = None,
+    repo_root: Path | None = None,
+    summaries_db: Path | None = None,
 ) -> tuple[int | str, str] | None:
     """Read the latest step from transcript.jsonl for real-time progress reporting."""
     resolved_brain_dir = CLI_BRAIN_DIR if brain_dir is None else brain_dir
@@ -273,14 +955,13 @@ def get_session_transcript_status(
         candidate_paths.append(
             resolved_brain_dir / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
         )
-
-    # Fallback to most recently updated transcript if conv_id not yet known
-    has_valid_path = bool(candidate_paths and any(p.exists() for p in candidate_paths))
-    if not has_valid_path and resolved_brain_dir.is_dir():
-        recent = sorted(
-            resolved_brain_dir.glob("*/.system_generated/logs/transcript.jsonl"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
+    else:
+        # Fallback to most recently updated transcript only when conv_id is not pinned
+        recent = _iter_scoped_transcript_files(
+            resolved_brain_dir,
+            pattern="*/.system_generated/logs/transcript.jsonl",
+            repo_root=repo_root,
+            summaries_db=summaries_db,
         )
         if recent:
             candidate_paths.append(recent[0])
@@ -374,6 +1055,8 @@ def extract_latest_agent_summary(
     conv_id: str | None = None,
     *,
     brain_dir: Path | None = None,
+    repo_root: Path | None = None,
+    summaries_db: Path | None = None,
 ) -> str | None:
     """Extract the concluding planner response from the latest session transcript."""
     resolved_brain_dir = CLI_BRAIN_DIR if brain_dir is None else brain_dir
@@ -389,14 +1072,15 @@ def extract_latest_agent_summary(
                 resolved_brain_dir / conv_id / ".system_generated" / "logs" / "transcript.jsonl",
             ]
         )
-
-    if resolved_brain_dir.is_dir():
-        for p in sorted(
-            resolved_brain_dir.glob("*/.system_generated/logs/transcript*.jsonl"),
-            key=lambda x: x.stat().st_mtime,
-            reverse=True,
-        ):
-            candidate_paths.append(p)
+    else:
+        candidate_paths.extend(
+            _iter_scoped_transcript_files(
+                resolved_brain_dir,
+                pattern="*/.system_generated/logs/transcript*.jsonl",
+                repo_root=repo_root,
+                summaries_db=summaries_db,
+            )
+        )
 
     target_file = next((p for p in candidate_paths if p.is_file()), None)
     if not target_file:
@@ -428,9 +1112,16 @@ def extract_last_agent_response(
     *,
     brain_dir: Path | None = None,
     cli_log_path: Path | None = None,
+    repo_root: Path | None = None,
+    summaries_db: Path | None = None,
 ) -> str:
     """Extract the final agent response from session transcripts or fallback CLI log."""
-    summary = extract_latest_agent_summary(conv_id=conv_id, brain_dir=brain_dir)
+    summary = extract_latest_agent_summary(
+        conv_id=conv_id,
+        brain_dir=brain_dir,
+        repo_root=repo_root,
+        summaries_db=summaries_db,
+    )
     if summary:
         return summary
     if cli_log_path and cli_log_path.is_file():
@@ -449,6 +1140,8 @@ def extract_session_transcript_metrics(
     conv_id: str | None = None,
     *,
     brain_dir: Path | None = None,
+    repo_root: Path | None = None,
+    summaries_db: Path | None = None,
 ) -> dict[str, Any]:
     """Parse session transcript to extract steps, tool counts, and estimated token/cost metrics."""
     resolved_brain_dir = CLI_BRAIN_DIR if brain_dir is None else brain_dir
@@ -464,14 +1157,15 @@ def extract_session_transcript_metrics(
                 resolved_brain_dir / conv_id / ".system_generated" / "logs" / "transcript.jsonl",
             ]
         )
-
-    if resolved_brain_dir.is_dir():
-        for p in sorted(
-            resolved_brain_dir.glob("*/.system_generated/logs/transcript*.jsonl"),
-            key=lambda x: x.stat().st_mtime,
-            reverse=True,
-        ):
-            candidate_paths.append(p)
+    else:
+        candidate_paths.extend(
+            _iter_scoped_transcript_files(
+                resolved_brain_dir,
+                pattern="*/.system_generated/logs/transcript*.jsonl",
+                repo_root=repo_root,
+                summaries_db=summaries_db,
+            )
+        )
 
     target_file = next((p for p in candidate_paths if p.is_file()), None)
 
@@ -673,20 +1367,44 @@ def check_recent_transcript_denial(
     conv_id: str | None = None,
     *,
     brain_dir: Path | None = None,
+    repo_root: Path | None = None,
+    summaries_db: Path | None = None,
 ) -> tuple[str, str | None] | None:
     """Check if the latest step in active conversation transcript recorded a denial."""
     resolved_brain_dir = CLI_BRAIN_DIR if brain_dir is None else brain_dir
     try:
         conv_dirs: list[Path] = []
-        if conv_id and (resolved_brain_dir / conv_id).is_dir():
-            conv_dirs = [resolved_brain_dir / conv_id]
+        if conv_id:
+            if (resolved_brain_dir / conv_id).is_dir():
+                conv_dirs = [resolved_brain_dir / conv_id]
         elif resolved_brain_dir.is_dir():
+            resolved_summaries_db = CLI_SUMMARIES_DB if summaries_db is None else summaries_db
+            db_records, excluded_ids, has_ws = (
+                _load_db_conversation_records(resolved_summaries_db)
+                if repo_root is not None
+                else ({}, set(), False)
+            )
             conv_dirs = [
-                d for d in resolved_brain_dir.iterdir() if d.is_dir() and not d.name.startswith(".")
+                d
+                for d in resolved_brain_dir.iterdir()
+                if d.is_dir()
+                and not d.name.startswith(".")
+                and (
+                    repo_root is None
+                    or conversation_belongs_to_repo(
+                        d.name,
+                        repo_root,
+                        brain_dir=resolved_brain_dir,
+                        summaries_db=resolved_summaries_db,
+                        db_records=db_records,
+                        excluded_ids=excluded_ids,
+                        has_workspace_metadata=has_ws,
+                    )
+                )
             ]
         if not conv_dirs:
             return None
-        latest_conv = max(conv_dirs, key=lambda d: d.stat().st_mtime)
+        latest_conv = max(conv_dirs, key=_get_conversation_mtime)
         for transcript_name in ("transcript_full.jsonl", "transcript.jsonl"):
             t_file = latest_conv / ".system_generated" / "logs" / transcript_name
             if not t_file.exists():
@@ -727,6 +1445,8 @@ def extract_denied_permission(
     *,
     brain_dir: Path | None = None,
     cli_log_file: Path | None = None,
+    repo_root: Path | None = None,
+    summaries_db: Path | None = None,
 ) -> tuple[str, str | None]:
     """Inspect CLI output, recent transcripts, or CLI logs to find denied permission and target."""
     resolved_brain_dir = CLI_BRAIN_DIR if brain_dir is None else brain_dir
@@ -777,15 +1497,37 @@ def extract_denied_permission(
     # 2. Inspect conversation transcript for exact error and target
     try:
         conv_dirs: list[Path] = []
-        if conv_id and (resolved_brain_dir / conv_id).is_dir():
-            conv_dirs = [resolved_brain_dir / conv_id]
+        if conv_id:
+            if (resolved_brain_dir / conv_id).is_dir():
+                conv_dirs = [resolved_brain_dir / conv_id]
         elif resolved_brain_dir.is_dir():
+            resolved_summaries_db = CLI_SUMMARIES_DB if summaries_db is None else summaries_db
+            db_records, excluded_ids, has_ws = (
+                _load_db_conversation_records(resolved_summaries_db)
+                if repo_root is not None
+                else ({}, set(), False)
+            )
             conv_dirs = [
-                d for d in resolved_brain_dir.iterdir() if d.is_dir() and not d.name.startswith(".")
+                d
+                for d in resolved_brain_dir.iterdir()
+                if d.is_dir()
+                and not d.name.startswith(".")
+                and (
+                    repo_root is None
+                    or conversation_belongs_to_repo(
+                        d.name,
+                        repo_root,
+                        brain_dir=resolved_brain_dir,
+                        summaries_db=resolved_summaries_db,
+                        db_records=db_records,
+                        excluded_ids=excluded_ids,
+                        has_workspace_metadata=has_ws,
+                    )
+                )
             ]
 
         if conv_dirs:
-            latest_conv = max(conv_dirs, key=lambda d: d.stat().st_mtime)
+            latest_conv = max(conv_dirs, key=_get_conversation_mtime)
             for transcript_name in ("transcript_full.jsonl", "transcript.jsonl"):
                 t_file = latest_conv / ".system_generated" / "logs" / transcript_name
                 if not t_file.exists():
@@ -935,18 +1677,50 @@ def extract_denied_permission(
     return perm_kind, target
 
 
+def _is_rule_safe_to_import_for_repo(rule: str, repo_root: Path) -> bool:
+    """Return `True` if a global `settings.json` allow rule is safe to inherit for `repo_root`."""
+    cleaned = rule.strip()
+    if not cleaned or cleaned == "command(read_file(*))" or cleaned == "command(*)":
+        return False
+    # Never inherit write_file(...) rules from global settings across repos
+    if cleaned.startswith("write_file("):
+        return False
+    if cleaned.startswith("read_file(") and cleaned.endswith(")"):
+        inner = cleaned[len("read_file(") : -1].strip().rstrip("/")
+        if inner == "*" or not inner:
+            return False
+        repo_paths = normalize_repo_paths(repo_root)
+        if any(inner == rp or inner.startswith(f"{rp}/") for rp in repo_paths):
+            return True
+        # Allow system/cache/tmp paths (e.g. ~/.gradle, /private/tmp/...), but do not inherit
+        # read_file(...) rules pointing directly into sibling repositories under parent dir.
+        code_parent = str(repo_root.resolve().parent).rstrip("/")
+        if (
+            code_parent
+            and code_parent not in ("", "/", str(Path.home()).rstrip("/"))
+            and inner.startswith(f"{code_parent}/")
+        ):
+            return False
+    return True
+
+
 def initialize_baseline_permissions(
     *,
     settings_file: Path | None = None,
     repo_root: Path | None = None,
     safe_baseline_allow: list[str] | None = None,
     default_deny: list[str] | None = None,
+    isolate_repo: bool = False,
+    global_settings_file: Path | None = None,
 ) -> None:
     """Configure least-privilege permissions in settings.json."""
     resolved_settings = SETTINGS_FILE if settings_file is None else settings_file
     resolved_repo_root = Path.cwd() if repo_root is None else repo_root
     resolved_allow = (
-        build_safe_baseline_allow(resolved_repo_root)
+        build_safe_baseline_allow(
+            resolved_repo_root,
+            alt_repo_root=None if isolate_repo else ALT_REPO_ROOT,
+        )
         if safe_baseline_allow is None
         else safe_baseline_allow
     )
@@ -959,15 +1733,45 @@ def initialize_baseline_permissions(
                 data = json.loads(resolved_settings.read_text(encoding="utf-8"))
             except Exception:
                 data = {}
+        elif isolate_repo:
+            seed_source = SETTINGS_FILE if global_settings_file is None else global_settings_file
+            if seed_source.is_file() and seed_source != resolved_settings:
+                with contextlib.suppress(Exception):
+                    seed_data = json.loads(seed_source.read_text(encoding="utf-8"))
+                    if isinstance(seed_data, dict):
+                        for k, v in seed_data.items():
+                            if k not in ("permissions", "trustedWorkspaces"):
+                                data[k] = v
+                        seed_perms = seed_data.get("permissions")
+                        if isinstance(seed_perms, dict):
+                            inherited_allow = [
+                                str(r)
+                                for r in seed_perms.get("allow", [])
+                                if isinstance(r, str)
+                                and _is_rule_safe_to_import_for_repo(r, resolved_repo_root)
+                            ]
+                            data["permissions"] = {
+                                "allow": inherited_allow,
+                                "ask": [],
+                                "deny": [
+                                    str(r) for r in seed_perms.get("deny", []) if isinstance(r, str)
+                                ],
+                            }
 
         # 1. Set toolPermission to proceed-in-sandbox
         data["toolPermission"] = "proceed-in-sandbox"
 
-        # 2. Add repo paths to trustedWorkspaces
-        trusted: list[str] = data.setdefault("trustedWorkspaces", [])
-        for p in (str(resolved_repo_root), str(resolved_repo_root.resolve())):
-            if p not in trusted:
-                trusted.append(p)
+        # 2. Add repo paths to trustedWorkspaces (strictly scoped when isolate_repo=True)
+        repo_ws_entries = list(
+            dict.fromkeys([str(resolved_repo_root), str(resolved_repo_root.resolve())])
+        )
+        if isolate_repo:
+            data["trustedWorkspaces"] = repo_ws_entries
+        else:
+            trusted: list[str] = data.setdefault("trustedWorkspaces", [])
+            for p in repo_ws_entries:
+                if p not in trusted:
+                    trusted.append(p)
 
         perms: dict[str, Any] = data.setdefault("permissions", {})
         allow_list: list[str] = perms.setdefault("allow", [])
@@ -979,14 +1783,20 @@ def initialize_baseline_permissions(
             allow_list.remove("command(*)")
             logger.info("Removed blanket 'command(*)' from allowlist.")
 
-        perms["allow"] = [
-            r
-            for r in allow_list
-            if not (
-                r.startswith("write_file(")
-                and (not r.startswith("write_file(/") or "/*" in r or r == "write_file(*)")
-            )
-        ]
+        repo_paths = normalize_repo_paths(resolved_repo_root)
+        cleaned_allow: list[str] = []
+        for r in allow_list:
+            if r.startswith("write_file("):
+                if not r.startswith("write_file(/") or "/*" in r or r == "write_file(*)":
+                    continue
+                if isolate_repo and r.endswith(")"):
+                    target_w = r[len("write_file(") : -1].rstrip("/")
+                    if not any(
+                        target_w == rp or target_w.startswith(f"{rp}/") for rp in repo_paths
+                    ):
+                        continue
+            cleaned_allow.append(r)
+        perms["allow"] = cleaned_allow
         allow_list = perms["allow"]
 
         perms["deny"] = [
@@ -1230,6 +2040,8 @@ class AntigravityAgent(AgentBackend):
         summaries_db: Path | None = None,
         cli_log_file: Path | None = None,
         settings_file: Path | None = None,
+        session_state_file: Path | None = None,
+        repo_root: Path | None = None,
         extra_bin_paths: list[Path] | None = None,
     ) -> None:
         self.agy_bin = agy_bin
@@ -1245,6 +2057,10 @@ class AntigravityAgent(AgentBackend):
         self.settings_file = (
             (base_dir / "settings.json") if settings_file is None else settings_file
         )
+        self.session_state_file = session_state_file
+        self.repo_root = repo_root
+        self._custom_cli_log_file = cli_log_file is not None
+        self._custom_settings_file = settings_file is not None
         self.extra_bin_paths = (
             [
                 Path.home() / ".local" / "bin",
@@ -1294,6 +2110,11 @@ class AntigravityAgent(AgentBackend):
         cli_log_offset = log_path.stat().st_size if log_path.exists() else 0
         turn_start_time = time.time()
         cmd = self.build_command(prompt, session_id=session_id)
+        if self._custom_settings_file and self.settings_file.is_file():
+            cmd[1:1] = ["--settings", str(self.settings_file)]
+        if self._custom_cli_log_file:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            cmd[1:1] = ["--log-file", str(log_path)]
 
         try:
             proc = subprocess.run(
@@ -1324,9 +2145,15 @@ class AntigravityAgent(AgentBackend):
             stderr_str = f"Antigravity turn timed out after {timeout}s"
 
         self._last_turn_output = full_output
-        resolved_session_id = (
-            self.get_latest_session_id(repo_root, since_timestamp=turn_start_time) or session_id
+        resolved_session_id = session_id or self.get_latest_session_id(
+            repo_root, since_timestamp=turn_start_time
         )
+        if resolved_session_id and self.session_state_file is not None:
+            save_repo_session_id(
+                self.session_state_file,
+                repo_root=repo_root,
+                conv_id=resolved_session_id,
+            )
         last_response = ""
         if resolved_session_id:
             last_response = self.extract_last_response(resolved_session_id, cli_log_path=log_path)
@@ -1361,11 +2188,21 @@ class AntigravityAgent(AgentBackend):
         repo_root: Path,
         since_timestamp: float | None = None,
     ) -> str | None:
-        """Resolve the latest conversation ID from `conversation_summaries.db` or `brain/`."""
+        """Resolve the latest conversation ID for `repo_root` from `summaries_db` or `brain/`."""
+        if since_timestamp is None and self.session_state_file is not None:
+            recovered = recover_repo_conversation_id(
+                repo_root,
+                session_state_file=self.session_state_file,
+                brain_dir=self.brain_dir,
+                summaries_db=self.summaries_db,
+            )
+            if recovered:
+                return recovered
         return get_latest_conversation_id(
             since_timestamp=0.0 if since_timestamp is None else since_timestamp,
             brain_dir=self.brain_dir,
             summaries_db=self.summaries_db,
+            repo_root=repo_root,
         )
 
     def get_session_status(
@@ -1378,6 +2215,8 @@ class AntigravityAgent(AgentBackend):
             session_id,
             since_timestamp=0.0 if since_timestamp is None else since_timestamp,
             brain_dir=self.brain_dir,
+            repo_root=self.repo_root,
+            summaries_db=self.summaries_db,
         )
         if status is None:
             return False, None
@@ -1394,6 +2233,8 @@ class AntigravityAgent(AgentBackend):
             session_id,
             since_timestamp=0.0 if since_timestamp is None else since_timestamp,
             brain_dir=self.brain_dir,
+            repo_root=self.repo_root,
+            summaries_db=self.summaries_db,
         )
         if status is None:
             return HeartbeatInfo(active=False, summary="", updated_at=0.0)
@@ -1415,6 +2256,8 @@ class AntigravityAgent(AgentBackend):
             conv_id=session_id,
             brain_dir=self.brain_dir,
             cli_log_path=self.cli_log_file if cli_log_path is None else cli_log_path,
+            repo_root=self.repo_root,
+            summaries_db=self.summaries_db,
         )
 
     def detect_permission_denials(
@@ -1436,6 +2279,8 @@ class AntigravityAgent(AgentBackend):
             since_timestamp=since_ts,
             conv_id=session_id,
             brain_dir=self.brain_dir,
+            repo_root=self.repo_root,
+            summaries_db=self.summaries_db,
         )
 
         has_output_denial = bool(
@@ -1459,6 +2304,8 @@ class AntigravityAgent(AgentBackend):
                 since_timestamp=since_ts,
                 brain_dir=self.brain_dir,
                 cli_log_file=log_path,
+                repo_root=self.repo_root,
+                summaries_db=self.summaries_db,
             )
 
         if perm_info is None:

@@ -34,8 +34,11 @@ from orchestack.agents import (
     get_session_transcript_status,
     initialize_baseline_permissions,
     is_transient_session_error,
+    load_repo_session_state,
     parse_denial_from_step,
     parse_iso_timestamp,
+    recover_all_repo_sessions,
+    recover_repo_conversation_id,
     whitelist_command_in_settings,
     whitelist_url_in_settings,
 )
@@ -742,3 +745,433 @@ def test_sqlite_polling_closes_fds_and_ensure_open_file_limit(tmp_path: Path) ->
     ):
         daemon_mod._ensure_open_file_limit(10240)
         mock_setrlimit.assert_called_once_with(resource.RLIMIT_NOFILE, (10240, 65536))
+
+
+def test_multi_repo_conversation_isolation_and_recovery(tmp_path: Path) -> None:
+    """Concurrent repos sharing brain/ and conversation_summaries.db never leak status or IDs."""
+    import contextlib
+
+    code_dir = tmp_path / "Code"
+    bth_repo = code_dir / "BlueTeamHarness" / "app"
+    sim_repo = code_dir / "vmo2-sim-swap-app"
+    verify_repo = code_dir / "vmo2-verify-app"
+    for r in (bth_repo, sim_repo, verify_repo):
+        (r / "prompts" / "queued").mkdir(parents=True)
+        (r / "prompts" / "implemented").mkdir(parents=True)
+
+    (bth_repo / "prompts" / "implemented" / "0015-canonical-rest-api-auth.md").write_text(
+        "# 0015\n", encoding="utf-8"
+    )
+    (sim_repo / "prompts" / "implemented" / "0003-android-core.md").write_text(
+        "# 0003\n", encoding="utf-8"
+    )
+    (sim_repo / "prompts" / "queued" / "0004-android-compose-ui.md").write_text(
+        "# 0004\n", encoding="utf-8"
+    )
+    (verify_repo / "prompts" / "queued" / "0000-bootstrap-plan-and-prompts.md").write_text(
+        "# 0000\n", encoding="utf-8"
+    )
+
+    brain_dir = tmp_path / "brain"
+    db_file = tmp_path / "conversation_summaries.db"
+    with contextlib.closing(sqlite3.connect(db_file)) as con:
+        con.execute(
+            "CREATE TABLE conversation_summaries ("
+            "conversation_id TEXT, "
+            "last_modified_time TEXT, "
+            "workspace_uris TEXT, "
+            "parent_conversation_id TEXT, "
+            "nesting_depth INTEGER, "
+            "killed INTEGER, "
+            "preview TEXT, "
+            "title TEXT"
+            ")"
+        )
+        # Verify repo (older)
+        con.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "conv-verify-0000",
+                "2026-12-02T16:54:29Z",
+                json.dumps([verify_repo.resolve().as_uri()]),
+                "",
+                0,
+                0,
+                "Definition of Done verification failed for 0000-bootstrap-plan-and-prompts.md.",
+                "",
+            ),
+        )
+        # Sim-swap 0003 (older) and 0004 (active at t=3000)
+        con.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "conv-sim-0003",
+                "2026-12-04T00:39:00Z",
+                json.dumps([sim_repo.resolve().as_uri()]),
+                "",
+                0,
+                0,
+                "Implement prompts/queued/0003-android-core.md.",
+                "",
+            ),
+        )
+        con.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "conv-sim-0004",
+                "2026-12-04T00:41:00Z",
+                json.dumps([sim_repo.resolve().as_uri()]),
+                "",
+                0,
+                0,
+                "Implement prompts/queued/0004-android-compose-ui.md.",
+                "",
+            ),
+        )
+        # Subagent inside sim-swap 0004 (newer timestamp, must be ignored as top-level session)
+        con.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "conv-sim-subagent",
+                "2026-12-04T00:42:30Z",
+                json.dumps([sim_repo.resolve().as_uri()]),
+                "conv-sim-0004",
+                1,
+                0,
+                "Subagent research task",
+                "",
+            ),
+        )
+        # BlueTeamHarness 0015 (NEWEST globally at 00:43:02Z - the exact leak scenario!)
+        con.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "conv-bth-0015",
+                "2026-12-04T00:43:02Z",
+                json.dumps([bth_repo.resolve().as_uri()]),
+                "",
+                0,
+                0,
+                "Implement prompts/queued/0015-canonical-rest-api-auth.md.",
+                "",
+            ),
+        )
+        con.commit()
+
+    t_start = parse_iso_timestamp("2026-12-04T00:40:00Z")
+    assert t_start is not None
+
+    _write_transcript(
+        brain_dir,
+        "conv-verify-0000",
+        [
+            {
+                "step_index": 0,
+                "source": "USER",
+                "type": "USER_INPUT",
+                "content": "Implement prompts/queued/0000-bootstrap-plan-and-prompts.md",
+            },
+            {
+                "step_index": 12,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "content": "Posted Phase 0000 clarifying questions.",
+            },
+        ],
+        mtime=t_start - 3600.0,
+    )
+    _write_transcript(
+        brain_dir,
+        "conv-sim-0004",
+        [
+            {
+                "step_index": 0,
+                "source": "USER",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-04T00:41:00Z",
+                "content": "Implement prompts/queued/0004-android-compose-ui.md",
+            },
+            {
+                "step_index": 42,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-04T00:41:30Z",
+                "content": "Building Compose eSIM journey screens.",
+            },
+        ],
+        mtime=t_start + 90.0,
+    )
+    _write_transcript(
+        brain_dir,
+        "conv-bth-0015",
+        [
+            {
+                "step_index": 479,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-04T00:43:02Z",
+                "content": "Implemented Prompt `0015` (0015-canonical-rest-api-auth).",
+            }
+        ],
+        mtime=t_start + 182.0,
+    )
+
+    # 1. Repo-scoped lookup for vmo2-sim-swap-app ignores newer conv-bth-0015 AND subagent
+    assert (
+        get_latest_conversation_id(
+            since_timestamp=t_start,
+            brain_dir=brain_dir,
+            summaries_db=db_file,
+            repo_root=sim_repo,
+        )
+        == "conv-sim-0004"
+    )
+
+    # 2. Transcript status and summary for vmo2-sim-swap-app never leak Step 479 from BTH
+    status = get_session_transcript_status(
+        None,
+        since_timestamp=t_start,
+        brain_dir=brain_dir,
+        repo_root=sim_repo,
+        summaries_db=db_file,
+    )
+    assert status == (42, "Gemini: Building Compose eSIM journey screens.")
+
+    sim_summary = extract_latest_agent_summary(
+        None,
+        brain_dir=brain_dir,
+        repo_root=sim_repo,
+        summaries_db=db_file,
+    )
+    assert sim_summary == "Building Compose eSIM journey screens."
+
+    sim_metrics = extract_session_transcript_metrics(
+        None,
+        brain_dir=brain_dir,
+        repo_root=sim_repo,
+        summaries_db=db_file,
+    )
+    assert sim_metrics["total_steps"] == 2
+
+    # 3. State recovery populates per-repo session_state.json for all 3 instances
+    sim_state_file = sim_repo / ".daemon" / "session_state.json"
+    sim_recovered = recover_all_repo_sessions(
+        sim_repo,
+        session_state_file=sim_state_file,
+        brain_dir=brain_dir,
+        summaries_db=db_file,
+    )
+    assert sim_recovered == {
+        "0004-android-compose-ui": "conv-sim-0004",
+        "0003-android-core": "conv-sim-0003",
+    }
+    persisted = load_repo_session_state(sim_state_file)
+    assert persisted["active_session_id"] == "conv-sim-0004"
+
+    assert (
+        recover_repo_conversation_id(
+            verify_repo,
+            prompt_name="0000-bootstrap-plan-and-prompts.md",
+            session_state_file=verify_repo / ".daemon" / "session_state.json",
+            brain_dir=brain_dir,
+            summaries_db=db_file,
+        )
+        == "conv-verify-0000"
+    )
+    assert (
+        recover_repo_conversation_id(
+            bth_repo,
+            prompt_name="0015-canonical-rest-api-auth.md",
+            session_state_file=bth_repo / ".daemon" / "session_state.json",
+            brain_dir=brain_dir,
+            summaries_db=db_file,
+        )
+        == "conv-bth-0015"
+    )
+
+
+def test_daemon_runner_pins_conv_id_settings_and_log_per_repo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """daemon_runner isolates --settings, --log-file, and -r <conv_id> across multi-turn runs."""
+    import importlib
+    import sys
+    import time
+    from typing import Any
+
+    from orchestack.config import RepoConfig
+
+    scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    daemon_mod: Any = importlib.import_module("daemon_runner")
+
+    code_dir = tmp_path / "Code"
+    sim_repo = code_dir / "vmo2-sim-swap-app"
+    other_repo = code_dir / "BlueTeamHarness"
+    (sim_repo / "prompts" / "queued").mkdir(parents=True)
+    (sim_repo / "prompts" / "implemented").mkdir(parents=True)
+    (sim_repo / "docs" / "learnings").mkdir(parents=True)
+    other_repo.mkdir(parents=True)
+
+    prompt_file = sim_repo / "prompts" / "queued" / "0004-android-ui.md"
+    prompt_file.write_text("# 0004 Android UI\n", encoding="utf-8")
+
+    global_settings = tmp_path / "global_settings.json"
+    global_settings.write_text(
+        json.dumps(
+            {
+                "permissions": {
+                    "allow": [
+                        f"write_file({other_repo})",
+                        f"write_file({other_repo}/)",
+                        f"read_file({other_repo}/secret.py)",
+                        "read_file(/Users/dev/.gradle/wrapper/dists)",
+                        "unsandboxed(./android/gradlew)",
+                        "command(read_file(*))",
+                    ],
+                    "deny": ["command(sudo)"],
+                },
+                "trustedWorkspaces": [str(other_repo)],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    brain_dir = tmp_path / "brain"
+    brain_dir.mkdir()
+    summaries_db = tmp_path / "absent.db"
+
+    saved_globals = {
+        k: (list(getattr(daemon_mod, k)) if k == "SAFE_BASELINE_ALLOW" else getattr(daemon_mod, k))
+        for k in (
+            "REPO_ROOT",
+            "QUEUED_DIR",
+            "IMPLEMENTED_DIR",
+            "LEARNINGS_DIR",
+            "PR_DESC_PATH",
+            "BRIEF_PATH",
+            "PHASE_0000_QUESTIONS_FILE",
+            "IMPLEMENTATION_STATS_PATH",
+            "DAEMON_DIR",
+            "LOCK_FILE",
+            "REVIEW_STATE_FILE",
+            "SESSION_STATE_FILE",
+            "SETTINGS_FILE",
+            "CLI_LOG_FILE",
+            "LOGS_DIR",
+            "PR_REVIEWS_FILE",
+            "DAEMON_METRICS_FILE",
+            "BASE_BRANCH",
+            "BRANCH_PREFIX",
+            "CHECK_CMD",
+            "REQUIRE_LEARNINGS",
+            "REQUIRE_PR_DESCRIPTION",
+            "ACTIVE_CONFIG",
+            "SAFE_BASELINE_ALLOW",
+            "_LAST_BACKEND_SESSION_ID",
+            "_LAST_BACKEND_RESPONSE",
+        )
+    }
+    try:
+        monkeypatch.setattr(daemon_mod, "_DEFAULT_SETTINGS_FILE", global_settings)
+        monkeypatch.setattr(daemon_mod, "CLI_BRAIN_DIR", brain_dir)
+        monkeypatch.setattr(daemon_mod, "CLI_SUMMARIES_DB", summaries_db)
+
+        cfg = RepoConfig(repo_root=sim_repo, require_pr_description=False)
+        daemon_mod.configure_runtime(cfg)
+        daemon_mod.initialize_baseline_permissions()
+
+        # Verify isolated .daemon/agy-settings.json
+        assert cfg.agy_settings_file.is_file()
+        iso_settings = json.loads(cfg.agy_settings_file.read_text(encoding="utf-8"))
+        assert iso_settings["trustedWorkspaces"] == [str(sim_repo.resolve())]
+        iso_allow = iso_settings["permissions"]["allow"]
+        assert f"write_file({sim_repo.resolve()})" in iso_allow
+        assert "unsandboxed(./android/gradlew)" in iso_allow
+        assert "read_file(/Users/dev/.gradle/wrapper/dists)" in iso_allow
+        assert f"write_file({other_repo})" not in iso_allow
+        assert f"read_file({other_repo}/secret.py)" not in iso_allow
+        assert "command(read_file(*))" not in iso_allow
+
+        recorded_cmds: list[list[str]] = []
+
+        def fake_run_process(
+            cmd: list[str],
+            log_file: Path,
+            prompt_name: str,
+            prompt_num: str,
+            active_time_offset: float = 0.0,
+        ) -> tuple[int, str]:
+            recorded_cmds.append(list(cmd))
+            now_ts = time.time()
+            if len(recorded_cmds) == 1:
+                # Turn 1: create sim-swap conversation AND a newer foreign repo conversation!
+                _write_transcript(
+                    brain_dir,
+                    "conv-sim-turn1",
+                    [
+                        {
+                            "step_index": 0,
+                            "source": "USER",
+                            "type": "USER_INPUT",
+                            "content": (
+                                f"[Repository: {sim_repo.resolve()}]\n"
+                                "Implement prompts/queued/0004-android-ui.md"
+                            ),
+                        }
+                    ],
+                    mtime=now_ts + 1.0,
+                )
+                _write_transcript(
+                    brain_dir,
+                    "conv-foreign-newer",
+                    [
+                        {
+                            "step_index": 479,
+                            "source": "USER",
+                            "type": "USER_INPUT",
+                            "content": (
+                                f"[Repository: {other_repo.resolve()}]\n"
+                                "Implement prompts/queued/0015-auth.md"
+                            ),
+                        }
+                    ],
+                    mtime=now_ts + 5.0,
+                )
+                return (0, "Partial progress")
+
+            # Turn 2: complete DoD
+            (sim_repo / "prompts" / "implemented" / prompt_file.name).write_text(
+                "# Done\n", encoding="utf-8"
+            )
+            (sim_repo / "docs" / "learnings" / f"{prompt_file.stem}-learnings.md").write_text(
+                "# Learnings\n", encoding="utf-8"
+            )
+            return (0, "Completed")
+
+        monkeypatch.setattr(daemon_mod, "check_definition_of_done", lambda *_a, **_kw: (True, ""))
+        monkeypatch.setattr(daemon_mod, "run_session_process", fake_run_process)
+
+        ok = daemon_mod.execute_prompt_session(agy_bin="agy", prompt_path=prompt_file)
+        assert ok is True
+        assert len(recorded_cmds) == 2
+
+        # Turn 1 passes --settings, --log-file, and [Repository: ...] header
+        cmd1 = recorded_cmds[0]
+        assert cmd1[cmd1.index("--settings") + 1] == str(cfg.agy_settings_file)
+        assert cmd1[cmd1.index("--log-file") + 1] == str(cfg.agy_cli_log_file)
+        assert f"[Repository: {sim_repo.resolve()}]" in cmd1[cmd1.index("-p") + 1]
+
+        # Turn 2 pins -r conv-sim-turn1 (NEVER -c and NEVER conv-foreign-newer!)
+        cmd2 = recorded_cmds[1]
+        assert "-c" not in cmd2
+        assert "-r" in cmd2
+        assert cmd2[cmd2.index("-r") + 1] == "conv-sim-turn1"
+
+        state = load_repo_session_state(cfg.session_state_file)
+        assert state["sessions_by_prompt"]["0004-android-ui"]["conversation_id"] == "conv-sim-turn1"
+    finally:
+        for key, val in saved_globals.items():
+            setattr(daemon_mod, key, val)

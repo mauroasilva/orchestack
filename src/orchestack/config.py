@@ -218,6 +218,18 @@ class RepoConfig:
         return self.daemon_dir / "review_state.json"
 
     @property
+    def session_state_file(self) -> Path:
+        return self.daemon_dir / "session_state.json"
+
+    @property
+    def agy_cli_log_file(self) -> Path:
+        return self.daemon_dir / "agy-cli.log"
+
+    @property
+    def agy_settings_file(self) -> Path:
+        return self.daemon_dir / "agy-settings.json"
+
+    @property
     def pr_reviews_file(self) -> Path:
         return self.logs_dir / "pr_reviews.json"
 

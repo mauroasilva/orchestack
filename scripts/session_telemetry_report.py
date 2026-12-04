@@ -119,10 +119,15 @@ __all__ = [
 ]
 
 
-def build_canonical_slug_map() -> dict[str, str]:
+def build_canonical_slug_map(repo_root: Path | None = None) -> dict[str, str]:
     """Return mapping of 4-digit prompt numbers to prompt slug names."""
     slug_map: dict[str, str] = {}
-    for p_dir in (IMPLEMENTED_DIR, QUEUED_DIR):
+    p_dirs = (
+        (repo_root / "prompts" / "implemented", repo_root / "prompts" / "queued")
+        if repo_root is not None
+        else (IMPLEMENTED_DIR, QUEUED_DIR)
+    )
+    for p_dir in p_dirs:
         if p_dir.is_dir():
             for f in p_dir.glob("*.md"):
                 m = re.match(r"^(\d{4})-(.*)", f.stem)
@@ -330,34 +335,21 @@ def parse_session_transcript(
     }
 
 
-def collect_telemetry_dataset() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
-    """Scan and process all sessions, returning (all_sessions, by_prompt)."""
-    slug_map = build_canonical_slug_map()
-    db_titles = load_conversation_titles()
-    raw_sessions = discover_all_sessions()
-
-    all_parsed: list[dict[str, Any]] = []
-    for conv_id, files in raw_sessions.items():
-        parsed = parse_session_transcript(conv_id, files, slug_map, db_titles)
-        if parsed:
-            all_parsed.append(parsed)
-
-    # Also include Claude Code and Codex sessions
-    for claude_sess in discover_claude_sessions(CLAUDE_PROJECTS_DIR, slug_map=slug_map):
-        all_parsed.append(claude_sess.to_dict())
-    for codex_sess in discover_codex_sessions(CODEX_SESSIONS_DIR, slug_map=slug_map):
-        all_parsed.append(codex_sess.to_dict())
-
-    all_parsed.sort(key=lambda s: s["mtime"])
-
-    by_prompt: dict[str, list[dict[str, Any]]] = {}
-    for s in all_parsed:
-        pnum = s.get("prompt_num")
-        if pnum:
-            if pnum not in by_prompt:
-                by_prompt[pnum] = []
-            by_prompt[pnum].append(s)
-
+def collect_telemetry_dataset(
+    repo_root: Path | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Scan and process all repo-scoped sessions, returning `(all_sessions, by_prompt)`."""
+    target_root = (repo_root if repo_root is not None else REPO_ROOT).resolve()
+    sessions, by_prompt_objs = collect_multi_agent_telemetry(
+        repo_root=target_root,
+        agy_cli_brain_dir=CLI_BRAIN_DIR,
+        agy_ide_brain_dir=IDE_BRAIN_DIR,
+        agy_summaries_dbs=(CLI_SUMMARIES_DB, IDE_SUMMARIES_DB),
+        claude_projects_dir=CLAUDE_PROJECTS_DIR,
+        codex_sessions_dir=CODEX_SESSIONS_DIR,
+    )
+    all_parsed = [s.to_dict() for s in sessions]
+    by_prompt = {pnum: [s.to_dict() for s in slist] for pnum, slist in by_prompt_objs.items()}
     return all_parsed, by_prompt
 
 
@@ -646,6 +638,14 @@ def main() -> None:
         default=None,
         help="Optional output path for IMPLEMENTATION_STATS.md when using --update-stats.",
     )
+    parser.add_argument(
+        "--reset-stats",
+        action="store_true",
+        help=(
+            "Recompute docs/IMPLEMENTATION_STATS.md from live repo telemetry "
+            "without merging prior rows."
+        ),
+    )
     args = parser.parse_args()
 
     if args.repo is not None:
@@ -657,11 +657,15 @@ def main() -> None:
             sys.stderr.write(f"Error: Repository path is not a directory: {resolved_repo}\n")
             sys.exit(1)
 
-    if args.update_stats or args.stats_file is not None:
+    if args.update_stats or args.reset_stats or args.stats_file is not None:
         repo_path = (args.repo.expanduser() if args.repo is not None else REPO_ROOT).resolve()
         stats_target = args.stats_file.expanduser().resolve() if args.stats_file else None
         try:
-            written = update_implementation_stats(repo_root=repo_path, output_path=stats_target)
+            written = update_implementation_stats(
+                repo_root=repo_path,
+                output_path=stats_target,
+                reset_existing=args.reset_stats,
+            )
         except OSError as exc:
             dest = stats_target or (repo_path / "docs" / "IMPLEMENTATION_STATS.md")
             sys.stderr.write(
@@ -680,7 +684,7 @@ def main() -> None:
 
     if args.format is not None or args.repo is not None or args.output is not None:
         repo_path = (args.repo.expanduser() if args.repo is not None else REPO_ROOT).resolve()
-        slug_map = build_canonical_slug_map()
+        slug_map = build_canonical_slug_map(repo_path)
         sessions, by_prompt_objs = collect_multi_agent_telemetry(repo_root=repo_path)
         fmt = args.format or ("json" if args.json else "markdown")
         if fmt == "json":

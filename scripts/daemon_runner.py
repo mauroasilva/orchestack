@@ -56,6 +56,9 @@ from orchestack.agents.antigravity import (  # noqa: E402
     add_allowed_rules as _agy_add_allowed_rules,
 )
 from orchestack.agents.antigravity import (  # noqa: E402
+    build_safe_baseline_allow as _agy_build_safe_baseline_allow,
+)
+from orchestack.agents.antigravity import (  # noqa: E402
     check_recent_soft_denial_in_cli_log as _agy_check_recent_soft_denial_in_cli_log,
 )
 from orchestack.agents.antigravity import (  # noqa: E402
@@ -87,6 +90,15 @@ from orchestack.agents.antigravity import (  # noqa: E402
 )
 from orchestack.agents.antigravity import (  # noqa: E402
     parse_iso_timestamp as _agy_parse_iso_timestamp,
+)
+from orchestack.agents.antigravity import (  # noqa: E402
+    recover_all_repo_sessions as _agy_recover_all_repo_sessions,
+)
+from orchestack.agents.antigravity import (  # noqa: E402
+    recover_repo_conversation_id as _agy_recover_repo_conversation_id,
+)
+from orchestack.agents.antigravity import (  # noqa: E402
+    save_repo_session_id as _agy_save_repo_session_id,
 )
 from orchestack.agents.base import AgentBackend  # noqa: E402
 from orchestack.agents.claude_code import ClaudeCodeAgent  # noqa: E402
@@ -140,6 +152,7 @@ _DEFAULT_IMPLEMENTATION_STATS_PATH = IMPLEMENTATION_STATS_PATH
 DAEMON_DIR = REPO_ROOT / ".daemon"
 LOCK_FILE = DAEMON_DIR / "daemon.lock"
 REVIEW_STATE_FILE = DAEMON_DIR / "review_state.json"
+SESSION_STATE_FILE = DAEMON_DIR / "session_state.json"
 PHASE_0000_QUESTIONS_FILE = DAEMON_DIR / "phase0000_questions.md"
 LOGS_DIR = REPO_ROOT / "logs"
 PR_REVIEWS_FILE = LOGS_DIR / "pr_reviews.json"
@@ -178,10 +191,13 @@ _LAST_RECONCILE_OPENED_PR = False
 CLI_DIR = Path.home() / ".gemini" / "antigravity-cli"
 
 SETTINGS_FILE = CLI_DIR / "settings.json"
+_DEFAULT_SETTINGS_FILE = SETTINGS_FILE
 CLI_BRAIN_DIR = CLI_DIR / "brain"
+_DEFAULT_CLI_BRAIN_DIR = CLI_BRAIN_DIR
 CLI_CONV_DIR = CLI_DIR / "conversations"
 CLI_SUMMARIES_DB = CLI_DIR / "conversation_summaries.db"
 CLI_LOG_FILE = CLI_DIR / "cli.log"
+_DEFAULT_CLI_LOG_FILE = CLI_LOG_FILE
 
 ALT_REPO_ROOT = Path.home() / "OneDrive - Virgin Media O2" / "Code" / "BlueTeamHarness"
 
@@ -248,8 +264,8 @@ logger = logging.getLogger("bth-daemon")
 def configure_runtime(config: RepoConfig) -> RepoConfig:
     """Rebind module-level repository paths and settings from a `RepoConfig`."""
     global REPO_ROOT, QUEUED_DIR, IMPLEMENTED_DIR, LEARNINGS_DIR, PR_DESC_PATH
-    global BRIEF_PATH, PHASE_0000_QUESTIONS_FILE
-    global IMPLEMENTATION_STATS_PATH
+    global BRIEF_PATH, PHASE_0000_QUESTIONS_FILE, SESSION_STATE_FILE
+    global IMPLEMENTATION_STATS_PATH, SETTINGS_FILE, CLI_LOG_FILE, SAFE_BASELINE_ALLOW
     global DAEMON_DIR, LOCK_FILE, REVIEW_STATE_FILE, LOGS_DIR, PR_REVIEWS_FILE
     global DAEMON_METRICS_FILE, BASE_BRANCH, BRANCH_PREFIX, CHECK_CMD
     global REQUIRE_LEARNINGS, REQUIRE_PR_DESCRIPTION, ACTIVE_CONFIG
@@ -264,10 +280,13 @@ def configure_runtime(config: RepoConfig) -> RepoConfig:
     DAEMON_DIR = config.daemon_dir
     LOCK_FILE = config.lock_file
     REVIEW_STATE_FILE = config.review_state_file
+    SESSION_STATE_FILE = config.session_state_file
     PHASE_0000_QUESTIONS_FILE = config.phase_0000_questions_file
     LOGS_DIR = config.logs_dir
     PR_REVIEWS_FILE = config.pr_reviews_file
     DAEMON_METRICS_FILE = config.daemon_metrics_file
+    SETTINGS_FILE = config.agy_settings_file
+    CLI_LOG_FILE = config.agy_cli_log_file
     BASE_BRANCH = config.base_branch
     BRANCH_PREFIX = config.branch_prefix
     CHECK_CMD = config.check_cmd
@@ -275,18 +294,7 @@ def configure_runtime(config: RepoConfig) -> RepoConfig:
     REQUIRE_PR_DESCRIPTION = config.require_pr_description
     ACTIVE_CONFIG = config
 
-    for rule in (
-        f"write_file({REPO_ROOT})",
-        f"write_file({REPO_ROOT}/)",
-        f"write_file({REPO_ROOT.resolve()})",
-        f"write_file({REPO_ROOT.resolve()}/)",
-        f"write_file({REPO_ROOT}/.git)",
-        f"write_file({REPO_ROOT}/.git/)",
-        f"write_file({REPO_ROOT.resolve()}/.git)",
-        f"write_file({REPO_ROOT.resolve()}/.git/)",
-    ):
-        if rule not in SAFE_BASELINE_ALLOW:
-            SAFE_BASELINE_ALLOW.append(rule)
+    SAFE_BASELINE_ALLOW = _agy_build_safe_baseline_allow(REPO_ROOT, alt_repo_root=None)
 
     return config
 
@@ -403,6 +411,36 @@ def send_notification(
         return False
 
 
+def _effective_cli_log_file() -> Path:
+    if (
+        ACTIVE_CONFIG is not None
+        and ACTIVE_CONFIG.agy_cli_log_file == CLI_LOG_FILE
+        and ACTIVE_CONFIG.repo_root != REPO_ROOT
+    ):
+        return REPO_ROOT / ".daemon" / "agy-cli.log"
+    return CLI_LOG_FILE
+
+
+def _effective_settings_file() -> Path:
+    if (
+        ACTIVE_CONFIG is not None
+        and ACTIVE_CONFIG.agy_settings_file == SETTINGS_FILE
+        and ACTIVE_CONFIG.repo_root != REPO_ROOT
+    ):
+        return REPO_ROOT / ".daemon" / "agy-settings.json"
+    return SETTINGS_FILE
+
+
+def _effective_session_state_file() -> Path:
+    if (
+        ACTIVE_CONFIG is not None
+        and ACTIVE_CONFIG.session_state_file == SESSION_STATE_FILE
+        and ACTIVE_CONFIG.repo_root != REPO_ROOT
+    ):
+        return REPO_ROOT / ".daemon" / "session_state.json"
+    return SESSION_STATE_FILE
+
+
 def _make_antigravity_agent(agy_bin: str = "agy") -> AntigravityAgent:
     """Create an AntigravityAgent bound to current daemon_runner path globals."""
     return AntigravityAgent(
@@ -410,24 +448,41 @@ def _make_antigravity_agent(agy_bin: str = "agy") -> AntigravityAgent:
         cli_dir=CLI_DIR,
         brain_dir=CLI_BRAIN_DIR,
         summaries_db=CLI_SUMMARIES_DB,
-        cli_log_file=CLI_LOG_FILE,
-        settings_file=SETTINGS_FILE,
+        cli_log_file=_effective_cli_log_file(),
+        settings_file=_effective_settings_file(),
+        session_state_file=_effective_session_state_file(),
+        repo_root=REPO_ROOT,
     )
 
 
 def initialize_baseline_permissions() -> None:
-    """Configure least-privilege permissions in settings.json."""
-    _agy_initialize_baseline_permissions(
-        settings_file=SETTINGS_FILE,
-        repo_root=REPO_ROOT,
-        safe_baseline_allow=SAFE_BASELINE_ALLOW,
-        default_deny=DEFAULT_DENY,
+    """Configure least-privilege permissions in settings.json (or per-repo agy-settings.json)."""
+    target_settings = _effective_settings_file()
+    isolate_repo = bool(
+        ACTIVE_CONFIG is not None
+        and target_settings != _DEFAULT_SETTINGS_FILE
+        and target_settings.name == "agy-settings.json"
     )
+    _agy_initialize_baseline_permissions(
+        settings_file=target_settings,
+        repo_root=REPO_ROOT,
+        safe_baseline_allow=None if isolate_repo else SAFE_BASELINE_ALLOW,
+        default_deny=DEFAULT_DENY,
+        isolate_repo=isolate_repo,
+        global_settings_file=_DEFAULT_SETTINGS_FILE,
+    )
+    if isolate_repo:
+        _agy_recover_all_repo_sessions(
+            REPO_ROOT,
+            session_state_file=_effective_session_state_file(),
+            brain_dir=CLI_BRAIN_DIR,
+            summaries_db=CLI_SUMMARIES_DB,
+        )
 
 
 def add_allowed_rules(rules: list[str] | str) -> None:
     """Add verified rule(s) to permissions.allow in settings.json."""
-    _agy_add_allowed_rules(rules, settings_file=SETTINGS_FILE)
+    _agy_add_allowed_rules(rules, settings_file=_effective_settings_file())
 
 
 add_allowed_rule = add_allowed_rules
@@ -456,7 +511,9 @@ def extract_denied_permission(
         conv_id=conv_id,
         since_timestamp=since_timestamp,
         brain_dir=CLI_BRAIN_DIR,
-        cli_log_file=CLI_LOG_FILE,
+        cli_log_file=_effective_cli_log_file(),
+        repo_root=REPO_ROOT if CLI_BRAIN_DIR == _DEFAULT_CLI_BRAIN_DIR else None,
+        summaries_db=CLI_SUMMARIES_DB,
     )
 
 
@@ -464,7 +521,7 @@ def check_recent_soft_denial_in_cli_log(since_offset: int = 0) -> str | None:
     """Inspect recent CLI log lines for soft-denied tool confirmations in print mode."""
     return _agy_check_recent_soft_denial_in_cli_log(
         since_offset=since_offset,
-        cli_log_file=CLI_LOG_FILE,
+        cli_log_file=_effective_cli_log_file(),
     )
 
 
@@ -477,6 +534,8 @@ def check_recent_transcript_denial(
         since_timestamp=since_timestamp,
         conv_id=conv_id,
         brain_dir=CLI_BRAIN_DIR,
+        repo_root=REPO_ROOT if CLI_BRAIN_DIR == _DEFAULT_CLI_BRAIN_DIR else None,
+        summaries_db=CLI_SUMMARIES_DB,
     )
 
 
@@ -495,20 +554,30 @@ def _normalize_db_timestamp(raw_ts: Any) -> float | None:
     return _agy_normalize_db_timestamp(raw_ts)
 
 
-def get_latest_conversation_id(since_timestamp: float = 0.0) -> str | None:
+def get_latest_conversation_id(
+    since_timestamp: float = 0.0,
+    *,
+    repo_root: Path | None = None,
+    prompt_name: str | None = None,
+) -> str | None:
     """Find the latest CLI conversation ID from CLI_SUMMARIES_DB or CLI_BRAIN_DIR."""
     return _agy_get_latest_conversation_id(
         since_timestamp=since_timestamp,
         brain_dir=CLI_BRAIN_DIR,
         summaries_db=CLI_SUMMARIES_DB,
+        repo_root=repo_root,
+        prompt_name=prompt_name,
     )
 
 
 def extract_session_transcript_metrics(conv_id: str | None = None) -> dict[str, Any]:
     """Parse session transcript to extract steps, tool counts, and estimated token/cost metrics."""
+    resolved_conv_id = conv_id or _LAST_BACKEND_SESSION_ID
     return _agy_extract_session_transcript_metrics(
-        conv_id=conv_id,
+        conv_id=resolved_conv_id,
         brain_dir=CLI_BRAIN_DIR,
+        repo_root=REPO_ROOT if CLI_BRAIN_DIR == _DEFAULT_CLI_BRAIN_DIR else None,
+        summaries_db=CLI_SUMMARIES_DB,
     )
 
 
@@ -560,7 +629,7 @@ def refresh_implementation_stats() -> Path | None:
         return None
 
 
-def record_daemon_metrics(record: dict[str, Any]) -> None:
+def record_daemon_metrics(record: dict[str, Any], *, refresh_stats: bool = True) -> None:
     """Append a structured metrics event to logs/daemon_metrics.jsonl."""
     try:
         LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -575,16 +644,42 @@ def record_daemon_metrics(record: dict[str, Any]) -> None:
             record.get("total_tokens_estimate", 0),
             record.get("estimated_cost_usd", 0.0),
         )
-        refresh_implementation_stats()
+        if refresh_stats:
+            refresh_implementation_stats()
     except Exception as e:
         logger.warning("Could not append to %s: %s", DAEMON_METRICS_FILE, e)
 
 
+def _commit_implementation_stats_if_dirty(stats_path: Path, prompt_slug: str) -> bool:
+    """Stage and commit `stats_path` if it has uncommitted changes on the active prompt branch."""
+    if not stats_path.is_file():
+        return False
+    status_res = run_cmd(["git", "status", "--porcelain", "--", str(stats_path)], check=False)
+    if status_res.returncode != 0 or not status_res.stdout.strip():
+        return False
+
+    logger.info("Committing updated %s onto active branch before push...", stats_path.name)
+    add_res = run_cmd(["git", "add", "--", str(stats_path)], check=False)
+    if add_res.returncode != 0:
+        logger.warning("Failed to stage %s: %s", stats_path, add_res.stderr)
+        return False
+
+    commit_msg = f"docs(telemetry): record {prompt_slug} implementation stats"
+    commit_res = run_cmd(["git", "commit", "-m", commit_msg], check=False)
+    if commit_res.returncode != 0:
+        logger.warning("Failed to commit %s: %s", stats_path, commit_res.stderr)
+        return False
+    return True
+
+
 def extract_latest_agent_summary(conv_id: str | None = None) -> str | None:
     """Extract the concluding planner response from the latest session transcript."""
+    resolved_conv_id = conv_id or _LAST_BACKEND_SESSION_ID
     summary = _agy_extract_latest_agent_summary(
-        conv_id=conv_id,
+        conv_id=resolved_conv_id,
         brain_dir=CLI_BRAIN_DIR,
+        repo_root=REPO_ROOT if CLI_BRAIN_DIR == _DEFAULT_CLI_BRAIN_DIR else None,
+        summaries_db=CLI_SUMMARIES_DB,
     )
     if summary:
         return summary
@@ -1443,13 +1538,35 @@ def setup_prompt_branch(
 def get_session_transcript_status(
     conv_id: str | None,
     since_timestamp: float = 0.0,
+    *,
+    repo_root: Path | None = None,
 ) -> tuple[int | str, str] | None:
     """Read the latest step from transcript.jsonl for real-time progress reporting."""
+    effective_root = repo_root
+    if effective_root is None and CLI_BRAIN_DIR == _DEFAULT_CLI_BRAIN_DIR:
+        effective_root = REPO_ROOT
     return _agy_get_session_transcript_status(
         conv_id,
         since_timestamp=since_timestamp,
         brain_dir=CLI_BRAIN_DIR,
+        repo_root=effective_root,
+        summaries_db=CLI_SUMMARIES_DB,
     )
+
+
+def _extract_pinned_conv_id_from_cmd(cmd: list[str]) -> str | None:
+    """Return explicit `-r` / `--conversation` / `--resume` ID from `cmd` if present."""
+    for idx, token in enumerate(cmd):
+        if token in ("-r", "--conversation", "--resume") and idx + 1 < len(cmd):
+            val = cmd[idx + 1].strip()
+            if val and not val.startswith("-"):
+                return val
+        for prefix in ("--conversation=", "--resume="):
+            if token.startswith(prefix):
+                val = token[len(prefix) :].strip()
+                if val:
+                    return val
+    return None
 
 
 def extract_previous_cumulative_time(log_file: Path) -> float:
@@ -1514,8 +1631,13 @@ def run_session_process(
         reader_thread = threading.Thread(target=stream_reader, daemon=True)
         reader_thread.start()
 
+        pinned_conv_id = _extract_pinned_conv_id_from_cmd(cmd)
         time.sleep(1.0)
-        conv_id = get_latest_conversation_id(since_timestamp=proc_start_time)
+        conv_id = pinned_conv_id or get_latest_conversation_id(
+            since_timestamp=proc_start_time,
+            repo_root=REPO_ROOT,
+            prompt_name=prompt_name,
+        )
 
         start_time = time.time()
         last_sync = time.time()
@@ -1543,13 +1665,16 @@ def run_session_process(
 
                 now = time.time()
 
-                # Periodically refresh conversation ID for live progress reporting
-                sync_interval = (
-                    (1.0 if now - start_time < 15.0 else 5.0) if conv_id is None else 15.0
-                )
-                if now - last_sync > sync_interval:
-                    conv_id = get_latest_conversation_id(since_timestamp=proc_start_time)
-                    last_sync = now
+                # Discover conversation ID only while unknown; once bound, never switch mid-turn
+                if conv_id is None:
+                    sync_interval = 1.0 if now - start_time < 15.0 else 5.0
+                    if now - last_sync > sync_interval:
+                        conv_id = get_latest_conversation_id(
+                            since_timestamp=proc_start_time,
+                            repo_root=REPO_ROOT,
+                            prompt_name=prompt_name,
+                        )
+                        last_sync = now
 
                 # Check if process has terminated
                 if proc.poll() is not None:
@@ -1895,6 +2020,40 @@ def _execute_backend_prompt_session(
         return False
 
 
+def _build_agy_session_cmd(
+    agy_bin: str,
+    prompt_text: str,
+    *,
+    model: str | None = None,
+    effort: str | None = None,
+    resume_session: bool = False,
+    conv_id: str | None = None,
+) -> list[str]:
+    """Construct sandboxed `agy` CLI command with per-repo `--settings`, `--log-file`, and `-r`."""
+    cmd = [
+        agy_bin,
+        "--sandbox",
+    ]
+    eff_settings = _effective_settings_file()
+    eff_log = _effective_cli_log_file()
+    if eff_settings != _DEFAULT_SETTINGS_FILE and eff_settings.is_file():
+        cmd.extend(["--settings", str(eff_settings)])
+    if eff_log != _DEFAULT_CLI_LOG_FILE:
+        eff_log.parent.mkdir(parents=True, exist_ok=True)
+        cmd.extend(["--log-file", str(eff_log)])
+    if resume_session:
+        if conv_id:
+            cmd.extend(["-r", conv_id])
+        else:
+            cmd.append("-c")
+    if model:
+        cmd.extend(["--model", model])
+    if effort:
+        cmd.extend(["--effort", effort])
+    cmd.extend(["-p", prompt_text])
+    return cmd
+
+
 def execute_prompt_session(
     agy_bin: str,
     prompt_path: Path,
@@ -1905,19 +2064,27 @@ def execute_prompt_session(
     agent_backend: AgentBackend | None = None,
 ) -> bool:
     """Run an agent session with sandbox isolation and an interactive/automated approval loop."""
+    global _LAST_BACKEND_SESSION_ID, _LAST_BACKEND_RESPONSE
+
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     log_file = LOGS_DIR / f"session-{prompt_path.stem}.log"
 
     match = re.match(r"^(\d{4})", prompt_path.name)
     prompt_num = match.group(1) if match else prompt_path.stem
-    title = f"BlueTeamHarness - Prompt {prompt_num}"
+    repo_label = REPO_ROOT.name or "Orchestack"
+    title = f"{repo_label} - Prompt {prompt_num}"
+    repo_header = f"[Repository: {REPO_ROOT}]\n"
 
     if custom_prompt:
-        kickoff_prompt = custom_prompt
-        continuation_prompt = custom_prompt
+        prefixed_custom = (
+            custom_prompt if "[Repository:" in custom_prompt else f"{repo_header}{custom_prompt}"
+        )
+        kickoff_prompt = prefixed_custom
+        continuation_prompt = prefixed_custom
         resume = True
     else:
         kickoff_prompt = (
+            f"{repo_header}"
             f"{title}: Read docs/PROTOCOL.md and follow it strictly. "
             f"Implement prompts/queued/{prompt_path.name}. "
             "Do not start any other prompt in this session.\n\n"
@@ -1931,6 +2098,7 @@ def execute_prompt_session(
             "5. Complete Definition of Done checklist"
         )
         continuation_prompt = (
+            f"{repo_header}"
             f"Please resume implementation of prompts/queued/{prompt_path.name} per PROTOCOL.md. "
             "Inspect the current workspace and repository state and continue."
         )
@@ -1969,18 +2137,28 @@ def execute_prompt_session(
             custom_prompt=custom_prompt,
         )
 
-    # Session launch using --sandbox (never --dangerously-skip-permissions)
-    cmd = [
-        agy_bin,
-        "--sandbox",
-    ]
+    session_state_path = _effective_session_state_file()
+    active_conv_id: str | None = None
     if resume:
-        cmd.append("-c")
-    if model:
-        cmd.extend(["--model", model])
-    if effort:
-        cmd.extend(["--effort", effort])
-    cmd.extend(["-p", kickoff_prompt])
+        active_conv_id = _agy_recover_repo_conversation_id(
+            REPO_ROOT,
+            prompt_name=prompt_path.name,
+            session_state_file=session_state_path,
+            brain_dir=CLI_BRAIN_DIR,
+            summaries_db=CLI_SUMMARIES_DB,
+        )
+    _LAST_BACKEND_SESSION_ID = active_conv_id
+    _LAST_BACKEND_RESPONSE = None
+
+    # Session launch using --sandbox (never --dangerously-skip-permissions)
+    cmd = _build_agy_session_cmd(
+        agy_bin,
+        kickoff_prompt,
+        model=model,
+        effort=effort,
+        resume_session=resume,
+        conv_id=active_conv_id,
+    )
 
     action_label = (
         "Resuming (review feedback)" if custom_prompt else ("Resuming" if resume else "Starting")
@@ -2005,19 +2183,23 @@ def execute_prompt_session(
 
     while True:
         if not is_first_turn:
-            # Continue the existing conversation session
-            cmd = [
+            # Continue the existing conversation session pinned to active_conv_id (-r)
+            turn_continuation = (
+                continuation_prompt
+                if "[Repository:" in continuation_prompt
+                else f"{repo_header}{continuation_prompt}"
+            )
+            cmd = _build_agy_session_cmd(
                 agy_bin,
-                "--sandbox",
-                "-c",
-            ]
-            if model:
-                cmd.extend(["--model", model])
-            if effort:
-                cmd.extend(["--effort", effort])
-            cmd.extend(["-p", continuation_prompt])
+                turn_continuation,
+                model=model,
+                effort=effort,
+                resume_session=True,
+                conv_id=active_conv_id,
+            )
 
-        cli_log_offset = CLI_LOG_FILE.stat().st_size if CLI_LOG_FILE.exists() else 0
+        eff_cli_log = _effective_cli_log_file()
+        cli_log_offset = eff_cli_log.stat().st_size if eff_cli_log.exists() else 0
         turn_start_time = time.time()
         returncode, full_output = run_session_process(
             cmd,
@@ -2029,7 +2211,20 @@ def execute_prompt_session(
         turn_duration = time.time() - turn_start_time
         cumulative_active_seconds += turn_duration
         is_first_turn = False
-        active_conv_id = get_latest_conversation_id(since_timestamp=turn_start_time)
+        if active_conv_id is None:
+            active_conv_id = get_latest_conversation_id(
+                since_timestamp=turn_start_time,
+                repo_root=REPO_ROOT,
+                prompt_name=prompt_path.name,
+            )
+        if active_conv_id:
+            _LAST_BACKEND_SESSION_ID = active_conv_id
+            _agy_save_repo_session_id(
+                session_state_path,
+                repo_root=REPO_ROOT,
+                conv_id=active_conv_id,
+                prompt_name=prompt_path.name,
+            )
 
         # 1. Check if a tool was auto-denied or soft-denied
         soft_denied_tool = check_recent_soft_denial_in_cli_log(since_offset=cli_log_offset)
@@ -2931,7 +3126,11 @@ def address_pr_feedback(
         logger.error("Session failed while addressing feedback for PR #%s.", pr_number)
         return False
 
-    # 4. Commit any changes if not already committed by the session
+    # 4. Refresh implementation stats and commit any changes if not already committed
+    if not (
+        is_phase_0000_prompt(prompt_path) and not (IMPLEMENTED_DIR / prompt_path.name).is_file()
+    ):
+        refresh_implementation_stats()
     status_res = run_cmd(["git", "status", "--porcelain"], check=False)
     if status_res.stdout.strip():
         logger.info("Committing changes made in response to PR review...")
@@ -3169,7 +3368,11 @@ def address_ci_failure(
         logger.error("Session failed while attempting to resolve CI failure on PR #%s.", pr_number)
         return False
 
-    # 4. Commit any changes made by the session
+    # 4. Refresh implementation stats and commit any changes made by the session
+    if not (
+        is_phase_0000_prompt(prompt_path) and not (IMPLEMENTED_DIR / prompt_path.name).is_file()
+    ):
+        refresh_implementation_stats()
     status_res = run_cmd(["git", "status", "--porcelain"], check=False)
     if status_res.stdout.strip():
         logger.info("Committing changes made to fix CI failure...")
@@ -3796,6 +3999,10 @@ def reconcile_startup_branch(
         if candidate and candidate.exists():
             dod_ok, dod_error = check_definition_of_done(candidate)
             if dod_ok:
+                phase_0000_pending_rec = is_phase_0000_prompt(
+                    candidate
+                ) and is_phase_0000_interview_pending(REPO_ROOT, candidate)
+                rec_stats_path = None if phase_0000_pending_rec else refresh_implementation_stats()
                 if has_uncommitted:
                     logger.info("Validated changes detected on '%s'. Committing...", current_branch)
                     run_cmd(["git", "add", "."])
@@ -3813,6 +4020,8 @@ def reconcile_startup_branch(
                         )
                         sys.exit(1)
                     run_cmd(["git", "commit", "-m", f"feat({slug}): implement {slug}"])
+                elif rec_stats_path is not None:
+                    _commit_implementation_stats_if_dirty(rec_stats_path, candidate.stem)
                 logger.info("Ensuring PR is open for completed branch '%s'...", current_branch)
                 pr_ok = ensure_pr_opened(gh_bin, current_branch, candidate, base_branch=base)
                 if not pr_ok:
@@ -3995,6 +4204,7 @@ def main() -> None:
             args.no_require_pr_description,
             args.auto_whitelist is not None,
             any(k.startswith("ORCHESTACK_") for k in os.environ),
+            not os.environ.get("PYTEST_CURRENT_TEST"),
         )
     )
     if has_config_overrides:
@@ -4215,9 +4425,13 @@ def main() -> None:
                 sound="Basso",
                 subtitle="Manual inspection required",
             )
-            conv_id = get_latest_conversation_id()
+            conv_id = _LAST_BACKEND_SESSION_ID or get_latest_conversation_id(
+                repo_root=REPO_ROOT,
+                prompt_name=next_prompt.name,
+            )
             record_daemon_metrics(
                 {
+                    "session_id": conv_id,
                     "prompt_name": next_prompt.name,
                     "prompt_slug": next_prompt.stem,
                     "branch": branch_name,
@@ -4233,7 +4447,10 @@ def main() -> None:
             sys.exit(1)
 
         # Step 6: Refresh implementation stats, verify commit count, and auto-commit if needed
-        refresh_implementation_stats()
+        phase_0000_pending = is_phase_0000_prompt(next_prompt) and is_phase_0000_interview_pending(
+            REPO_ROOT, next_prompt
+        )
+        stats_path = None if phase_0000_pending else refresh_implementation_stats()
         new_commits = count_new_commits(branch_name)
 
         if new_commits == 0:
@@ -4260,12 +4477,12 @@ def main() -> None:
                 commit_msg = f"feat({next_prompt.stem}): implement {next_prompt.stem}"
                 run_cmd(["git", "commit", "-m", commit_msg])
                 new_commits = count_new_commits(branch_name)
-
-        if (
-            new_commits == 0
-            and is_phase_0000_prompt(next_prompt)
-            and is_phase_0000_interview_pending(REPO_ROOT, next_prompt)
+        elif stats_path is not None and _commit_implementation_stats_if_dirty(
+            stats_path, next_prompt.stem
         ):
+            new_commits = count_new_commits(branch_name)
+
+        if new_commits == 0 and phase_0000_pending:
             commit_msg = f"chore({next_prompt.stem}): bootstrap interview questions"
             run_cmd(["git", "commit", "--allow-empty", "-m", commit_msg], check=False)
             new_commits = count_new_commits(branch_name)
@@ -4300,15 +4517,19 @@ def main() -> None:
         # Refresh branch_name in case ensure_pr_opened renamed it to avoid collision
         branch_name = get_current_branch()
 
-        # Step 8: Telemetry extraction and metrics recording
+        # Step 8: Telemetry extraction and metrics recording (stats already committed in Step 6)
         pr_num = None
         pr_status = get_branch_pr_status(gh_bin, branch_name)
         if pr_status:
             pr_num = pr_status.get("number")
 
-        conv_id = get_latest_conversation_id()
+        conv_id = _LAST_BACKEND_SESSION_ID or get_latest_conversation_id(
+            repo_root=REPO_ROOT,
+            prompt_name=next_prompt.name,
+        )
         record_daemon_metrics(
             {
+                "session_id": conv_id,
                 "prompt_name": next_prompt.name,
                 "prompt_slug": next_prompt.stem,
                 "branch": branch_name,
@@ -4319,7 +4540,8 @@ def main() -> None:
                 "ci_heal_attempts": get_ci_heal_attempts(pr_num) if pr_num else 0,
                 "review_feedback_attempts": get_review_feedback_attempts(pr_num) if pr_num else 0,
                 **extract_session_transcript_metrics(conv_id),
-            }
+            },
+            refresh_stats=False,
         )
 
         if args.once:

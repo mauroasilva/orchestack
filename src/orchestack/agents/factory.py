@@ -61,11 +61,19 @@ def create_agent_backend(
 
     normalized = normalize_agent_backend_name(raw_name)
     if normalized == "agy":
+        cfg_settings = config.agy_settings_file if isinstance(config, RepoConfig) else None
+        cfg_log = cli_log_path or (
+            config.agy_cli_log_file if isinstance(config, RepoConfig) else None
+        )
+        cfg_session_state = config.session_state_file if isinstance(config, RepoConfig) else None
         return AntigravityAgent(
             agy_bin=agent_bin or "agy",
             model=model,
             effort=effort,
-            cli_log_file=cli_log_path,
+            cli_log_file=cfg_log,
+            settings_file=cfg_settings,
+            session_state_file=cfg_session_state,
+            repo_root=resolved_root,
         )
     if normalized == "claude":
         return ClaudeCodeAgent(
