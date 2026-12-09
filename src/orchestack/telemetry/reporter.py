@@ -1600,12 +1600,96 @@ def collect_multi_agent_telemetry(
     for codex_sess in discover_codex_sessions(x_dir, slug_map=slug_map, repo_root=root):
         by_key[("codex", codex_sess.session_id)] = codex_sess
 
-    # 4. Daemon logs (.daemon/logs/ and logs/)
+    # 4. Daemon state (.daemon/session_state.json v2 ledger) & daemon logs (.daemon/logs/ and logs/)
     live_prompts_with_transcript = {
         s.prompt_num
         for s in by_key.values()
-        if s.prompt_num and not s.session_id.startswith("metrics-")
+        if s.prompt_num and not s.session_id.startswith(("metrics-", "legacy-"))
     }
+
+    session_state_path = root / ".daemon" / "session_state.json"
+    if session_state_path.is_file():
+        try:
+            raw_state = json.loads(session_state_path.read_text(encoding="utf-8", errors="replace"))
+            state_mtime = session_state_path.stat().st_mtime
+            raw_prompts = (
+                raw_state.get("sessions_by_prompt") if isinstance(raw_state, Mapping) else None
+            )
+            if isinstance(raw_prompts, Mapping):
+                for raw_slug, p_entry in raw_prompts.items():
+                    if not isinstance(p_entry, Mapping):
+                        continue
+                    slug_str = str(raw_slug)
+                    m_pnum = re.match(r"^(\d{4})", slug_str)
+                    pnum = m_pnum.group(1) if m_pnum else None
+                    c_slug = slug_map.get(pnum, slug_str) if pnum else slug_str
+                    convs = p_entry.get("conversations")
+                    if not isinstance(convs, list):
+                        continue
+                    for conv in convs:
+                        if not isinstance(conv, Mapping):
+                            continue
+                        cid = str(conv.get("conversation_id") or "").strip()
+                        if not cid:
+                            continue
+                        if cid.startswith("legacy-") and pnum in live_prompts_with_transcript:
+                            continue
+                        backend_str = str(conv.get("backend") or "agy")
+                        model_str = str(conv.get("model") or "gemini")
+                        usage = conv.get("billed_usage")
+                        u_map: Mapping[str, Any] = usage if isinstance(usage, Mapping) else {}
+                        in_t = int(u_map.get("input_tokens") or 0)
+                        cw_t = int(u_map.get("cache_write_tokens") or 0)
+                        cr_t = int(u_map.get("cache_read_tokens") or 0)
+                        out_t = int(u_map.get("output_tokens") or 0)
+                        dur_s = float(u_map.get("duration_seconds") or 0.0)
+                        cost_u = float(u_map.get("cost_usd") or 0.0)
+                        steps_cnt = int(conv.get("steps") or 0)
+                        tot_t = in_t + cw_t + cr_t + out_t
+                        key = (backend_str, cid)
+                        if key in by_key:
+                            ex_sess = by_key[key]
+                            if pnum and not ex_sess.prompt_num:
+                                ex_sess.prompt_num = pnum
+                                ex_sess.prompt_slug = c_slug
+                            if tot_t > ex_sess.total_tokens:
+                                ex_sess.input_tokens = in_t
+                                ex_sess.cache_write_tokens = cw_t
+                                ex_sess.cache_read_tokens = cr_t
+                                ex_sess.cached_input_tokens = cr_t
+                                ex_sess.output_tokens = out_t
+                                ex_sess.total_tokens = tot_t
+                                ex_sess.estimated_cost_usd = max(ex_sess.estimated_cost_usd, cost_u)
+                                ex_sess.duration_seconds = max(ex_sess.duration_seconds, dur_s)
+                        elif tot_t > 0 or dur_s > 0.0 or cost_u > 0.0:
+                            by_key[key] = SessionTelemetry(
+                                session_id=cid,
+                                backend=backend_str,
+                                model=model_str,
+                                prompt_num=pnum,
+                                prompt_slug=c_slug,
+                                total_steps=steps_cnt,
+                                num_turns=steps_cnt,
+                                input_tokens=in_t,
+                                cache_write_tokens=cw_t,
+                                cache_read_tokens=cr_t,
+                                cached_input_tokens=cr_t,
+                                output_tokens=out_t,
+                                total_tokens=tot_t,
+                                estimated_cost_usd=cost_u,
+                                duration_seconds=dur_s,
+                                start_time=str(conv["started_at"])
+                                if conv.get("started_at")
+                                else None,
+                                end_time=str(conv["last_active_at"])
+                                if conv.get("last_active_at")
+                                else None,
+                                mtime=state_mtime,
+                                source_path=str(session_state_path),
+                            )
+        except Exception:
+            pass
+
     seen_log_files: set[Path] = set()
     for ldir in log_dirs:
         if not ldir.is_dir():

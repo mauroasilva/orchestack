@@ -704,7 +704,10 @@ def test_address_pr_feedback_and_ci_failure_refresh_stats_before_commit(
         if cmd[:3] == ["git", "status", "--porcelain"]:
             call_order.append("git_status")
             return subprocess.CompletedProcess(
-                cmd, 0, stdout=" M docs/IMPLEMENTATION_STATS.md\n", stderr=""
+                cmd,
+                0,
+                stdout=" M src/orchestack/config.py\n M docs/IMPLEMENTATION_STATS.md\n",
+                stderr="",
             )
         if cmd[:2] == ["git", "commit"]:
             call_order.append("git_commit")

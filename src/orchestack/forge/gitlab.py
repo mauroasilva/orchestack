@@ -10,7 +10,7 @@ import logging
 import re
 import subprocess
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +24,12 @@ from orchestack.forge.github import (
     RunCmdCallable,
     _default_run_cmd,
     truncate_pr_comment,
+)
+from orchestack.recovery import (
+    SecurityFinding,
+    clean_ci_job_trace,
+    extract_security_findings_from_trace,
+    parse_security_report_json,
 )
 
 logger = logging.getLogger("orchestack.forge.gitlab")
@@ -696,8 +702,97 @@ class GitLabForge:
             }
         ]
 
+    @staticmethod
+    def _is_security_job(job: Mapping[str, Any]) -> bool:
+        """Return True if `job` is a security, SAST, IaC, secret-scan, or `.post` gate job."""
+        name = str(job.get("name") or "").lower()
+        stage = str(job.get("stage") or "").lower()
+        if stage == ".post":
+            return True
+        return any(
+            kw in name
+            for kw in (
+                "sast",
+                "kics",
+                "orca",
+                "secret",
+                "security",
+                "exclusion",
+                "trivy",
+                "semgrep",
+                "checkov",
+                "dependency_scanning",
+                "container_scanning",
+                "dast",
+                "iac-scan",
+            )
+        )
+
+    def fetch_job_security_findings(
+        self,
+        job: Mapping[str, Any],
+        raw_trace: str = "",
+    ) -> list[SecurityFinding]:
+        """Download and parse `gl-*-report.json` or trace security findings for a failed job."""
+        jid = job.get("id")
+        jname = str(job.get("name") or jid or "security-scan")
+        findings: list[SecurityFinding] = []
+
+        artifact_paths: list[str] = []
+        raw_artifacts = job.get("artifacts")
+        if isinstance(raw_artifacts, list):
+            for art in raw_artifacts:
+                if not isinstance(art, Mapping):
+                    continue
+                ftype = str(art.get("file_type") or "").lower()
+                fname = str(art.get("filename") or "").strip()
+                if not fname or fname.endswith(".gz") or fname.endswith(".zip"):
+                    continue
+                if (
+                    ftype
+                    in {
+                        "sast",
+                        "secret_detection",
+                        "dependency_scanning",
+                        "container_scanning",
+                        "dast",
+                        "iac",
+                    }
+                    or fname.endswith((".json", ".sarif"))
+                ) and fname not in artifact_paths:
+                    artifact_paths.append(fname)
+
+        if not artifact_paths and self._is_security_job(job):
+            lower_name = jname.lower()
+            if "secret" in lower_name:
+                artifact_paths.append("gl-secret-detection-report.json")
+            elif "kics" in lower_name or "iac" in lower_name or "orca" in lower_name:
+                artifact_paths.extend(["gl-iac-sast-report.json", "gl-sast-report.json"])
+            elif "sast" in lower_name:
+                artifact_paths.append("gl-sast-report.json")
+            elif "dependency" in lower_name:
+                artifact_paths.append("gl-dependency-scanning-report.json")
+
+        if jid is not None:
+            for art_path in artifact_paths[:3]:
+                clean_art = art_path.lstrip("/")
+                res = self._run_cmd(
+                    [
+                        self.glab_bin,
+                        "api",
+                        f"projects/{self.encoded_project_path}/jobs/{jid}/artifacts/{clean_art}",
+                    ],
+                    check=False,
+                )
+                if res.returncode == 0 and res.stdout and res.stdout.strip():
+                    findings.extend(parse_security_report_json(res.stdout, default_scanner=jname))
+
+        if raw_trace:
+            findings.extend(extract_security_findings_from_trace(raw_trace, scanner_name=jname))
+        return findings
+
     def fetch_latest_failed_ci_run(self, branch_name: str) -> dict[str, Any] | None:
-        """Return failed GitLab CI pipeline details and job trace logs for `branch_name`."""
+        """Return failed GitLab CI pipeline details, cleaned job traces, and security findings."""
         encoded_branch = urllib.parse.quote(branch_name, safe="")
         res = self._run_cmd(
             [
@@ -723,6 +818,7 @@ class GitLabForge:
             pipeline_id = latest.get("id")
             jobs = self.get_pipeline_jobs(pipeline_id) if pipeline_id is not None else []
             failed_traces: list[str] = []
+            security_findings: list[SecurityFinding] = []
             quota_failure = is_gitlab_ci_quota_failure(latest)
 
             for job in jobs:
@@ -732,12 +828,24 @@ class GitLabForge:
                     quota_failure = True
                 jid = job.get("id")
                 jname = str(job.get("name") or jid or "job")
+                raw_trace = ""
                 if jid is not None:
-                    trace = self.get_job_trace(jid)
-                    if is_gitlab_ci_quota_failure(trace):
+                    raw_trace = self.get_job_trace(jid)
+                    if is_gitlab_ci_quota_failure(raw_trace):
                         quota_failure = True
-                    if trace.strip():
-                        failed_traces.append(f"=== Job: {jname} (#{jid}) ===\n{trace.strip()}")
+                    cleaned_trace = (
+                        raw_trace.strip()
+                        if quota_failure
+                        else clean_ci_job_trace(raw_trace, max_chars=4000, max_lines=80)
+                    )
+                    if cleaned_trace:
+                        failed_traces.append(f"=== Job: {jname} (#{jid}) ===\n{cleaned_trace}")
+                if not quota_failure and (
+                    job.get("artifacts") is not None or self._is_security_job(job) or raw_trace
+                ):
+                    security_findings.extend(
+                        self.fetch_job_security_findings(job, raw_trace=raw_trace)
+                    )
 
             combined_logs = "\n\n".join(failed_traces)
             if len(combined_logs) > MAX_FAILED_LOG_CHARS:
@@ -745,7 +853,7 @@ class GitLabForge:
                     "... [truncated output] ...\n" + combined_logs[-MAX_FAILED_LOG_CHARS:]
                 )
 
-            return {
+            payload: dict[str, Any] = {
                 "databaseId": pipeline_id,
                 "status": "completed",
                 "conclusion": "failure",
@@ -755,12 +863,40 @@ class GitLabForge:
                 "failed_logs": combined_logs,
                 "billing_or_quota_failure": quota_failure,
             }
+            if security_findings:
+                payload["security_findings"] = [f.to_dict() for f in security_findings]
+            return payload
         except Exception as e:
             logger.warning("Error fetching GitLab CI pipeline details for '%s': %s", branch_name, e)
             return None
 
+    def get_pr_body(self, pr_number: int | str) -> str | None:
+        """Fetch current MR description via GitLab REST API."""
+        res = self._run_cmd(
+            [
+                self.glab_bin,
+                "api",
+                f"projects/{self.encoded_project_path}/merge_requests/{pr_number}",
+            ],
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout or not res.stdout.strip():
+            return None
+        try:
+            data = json.loads(res.stdout)
+            if isinstance(data, dict):
+                desc_val = data.get("description")
+                if isinstance(desc_val, str):
+                    return desc_val
+        except Exception:
+            pass
+        return None
+
     def update_pr_description(self, pr_number: int | str, body: str) -> bool:
-        """Update merge request `pr_number` description via `glab mr update`."""
+        """Update merge request `pr_number` description idempotently via `glab mr update`."""
+        existing = self.get_pr_body(pr_number)
+        if existing is not None and existing.strip() == body.strip():
+            return True
         res = self._run_cmd(
             [
                 self.glab_bin,

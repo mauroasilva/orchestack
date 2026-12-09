@@ -581,11 +581,11 @@ def load_repo_session_state(session_state_file: Path) -> dict[str, Any]:
     try:
         raw = json.loads(session_state_file.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
+            preserved = dict(raw)
             sessions = raw.get("sessions_by_prompt")
-            return {
-                "active_session_id": raw.get("active_session_id"),
-                "sessions_by_prompt": dict(sessions) if isinstance(sessions, dict) else {},
-            }
+            preserved["active_session_id"] = raw.get("active_session_id")
+            preserved["sessions_by_prompt"] = dict(sessions) if isinstance(sessions, dict) else {}
+            return preserved
     except Exception:
         pass
     return {"active_session_id": None, "sessions_by_prompt": {}}
@@ -601,23 +601,54 @@ def save_repo_session_id(
     """Persist `conv_id` for `repo_root` (and optional `prompt_name`) in `session_state_file`."""
     if not conv_id or not conv_id.strip():
         return
+    from orchestack import DAEMON_STATE_SCHEMA_VERSION, ORCHESTACK_VERSION
+
     clean_id = conv_id.strip()
     state = load_repo_session_state(session_state_file)
+    state.setdefault("schema_version", DAEMON_STATE_SCHEMA_VERSION)
+    state["orchestack_version"] = ORCHESTACK_VERSION
     state["repo_root"] = str(repo_root.resolve())
     state["active_session_id"] = clean_id
     sessions_by_prompt: dict[str, Any] = state.setdefault("sessions_by_prompt", {})
     now_iso = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     if prompt_name:
         stem = Path(prompt_name).stem
-        sessions_by_prompt[stem] = {
-            "conversation_id": clean_id,
-            "prompt_name": Path(prompt_name).name,
-            "repo_root": str(repo_root.resolve()),
-            "updated_at": now_iso,
-        }
+        existing_entry = sessions_by_prompt.get(stem)
+        entry: dict[str, Any] = dict(existing_entry) if isinstance(existing_entry, dict) else {}
+        entry["latest_conversation_id"] = clean_id
+        entry["conversation_id"] = clean_id
+        entry["prompt_name"] = Path(prompt_name).name
+        entry["repo_root"] = str(repo_root.resolve())
+        entry["updated_at"] = now_iso
+        entry.setdefault("stats_synced_to_default_branch", False)
+        convs_raw = entry.get("conversations")
+        convs: list[dict[str, Any]] = list(convs_raw) if isinstance(convs_raw, list) else []
+        if not any(isinstance(c, dict) and c.get("conversation_id") == clean_id for c in convs):
+            convs.append(
+                {
+                    "conversation_id": clean_id,
+                    "kind": "initial" if not convs else "dod_retry",
+                    "started_at": now_iso,
+                    "last_active_at": now_iso,
+                    "steps": 0,
+                    "current_context_tokens": 0,
+                    "billed_usage": {
+                        "input_tokens": 0,
+                        "cache_write_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 0,
+                        "duration_seconds": 0.0,
+                        "cost_usd": 0.0,
+                    },
+                }
+            )
+        entry["conversations"] = convs
+        sessions_by_prompt[stem] = entry
     try:
         session_state_file.parent.mkdir(parents=True, exist_ok=True)
-        session_state_file.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        tmp_path = session_state_file.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        tmp_path.replace(session_state_file)
     except OSError as exc:
         logger.debug("Could not persist session state to %s: %s", session_state_file, exc)
 
@@ -731,20 +762,46 @@ def recover_all_repo_sessions(
             ):
                 state["active_session_id"] = latest_conv_id
         sessions_map: dict[str, Any] = state.setdefault("sessions_by_prompt", {})
+        from orchestack import DAEMON_STATE_SCHEMA_VERSION, ORCHESTACK_VERSION
+
+        state.setdefault("schema_version", DAEMON_STATE_SCHEMA_VERSION)
+        state["orchestack_version"] = ORCHESTACK_VERSION
         now_iso = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         for stem, cid in recovered.items():
             sessions_map.setdefault(
                 stem,
                 {
+                    "latest_conversation_id": cid,
                     "conversation_id": cid,
                     "prompt_name": f"{stem}.md",
                     "repo_root": str(repo_root.resolve()),
                     "updated_at": now_iso,
+                    "stats_synced_to_default_branch": False,
+                    "conversations": [
+                        {
+                            "conversation_id": cid,
+                            "kind": "initial",
+                            "started_at": now_iso,
+                            "last_active_at": now_iso,
+                            "steps": 0,
+                            "current_context_tokens": 0,
+                            "billed_usage": {
+                                "input_tokens": 0,
+                                "cache_write_tokens": 0,
+                                "cache_read_tokens": 0,
+                                "output_tokens": 0,
+                                "duration_seconds": 0.0,
+                                "cost_usd": 0.0,
+                            },
+                        }
+                    ],
                 },
             )
         with contextlib.suppress(OSError):
             session_state_file.parent.mkdir(parents=True, exist_ok=True)
-            session_state_file.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+            tmp_path = session_state_file.with_suffix(".json.tmp")
+            tmp_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+            tmp_path.replace(session_state_file)
 
     return recovered
 
@@ -769,7 +826,7 @@ def recover_repo_conversation_id(
         if prompt_name:
             entry = sessions_by_prompt.get(Path(prompt_name).stem)
             if isinstance(entry, dict):
-                raw_cid = entry.get("conversation_id")
+                raw_cid = entry.get("latest_conversation_id") or entry.get("conversation_id")
                 if isinstance(raw_cid, str) and raw_cid.strip():
                     stored_id = raw_cid.strip()
         else:
@@ -1243,6 +1300,218 @@ def extract_session_transcript_metrics(
     return metrics
 
 
+def extract_conversation_turn_metrics(
+    conv_id: str | None = None,
+    *,
+    brain_dir: Path | None = None,
+    repo_root: Path | None = None,
+    summaries_db: Path | None = None,
+) -> dict[str, Any]:
+    """Extract per-conversation step count, final-turn context window size, and billed usage.
+
+    `current_context_tokens` reflects ONLY the final turn's prompt window size on `conv_id`
+    (`last_input_tokens + last_cache_write_tokens + last_cache_read_tokens`), NEVER cumulative
+    multi-turn billed tokens across steps.
+    """
+    resolved_brain_dir = CLI_BRAIN_DIR if brain_dir is None else brain_dir
+    candidate_paths: list[Path] = []
+    if conv_id:
+        candidate_paths.extend(
+            [
+                resolved_brain_dir
+                / conv_id
+                / ".system_generated"
+                / "logs"
+                / "transcript_full.jsonl",
+                resolved_brain_dir / conv_id / ".system_generated" / "logs" / "transcript.jsonl",
+            ]
+        )
+    else:
+        candidate_paths.extend(
+            _iter_scoped_transcript_files(
+                resolved_brain_dir,
+                pattern="*/.system_generated/logs/transcript*.jsonl",
+                repo_root=repo_root,
+                summaries_db=summaries_db,
+            )
+        )
+
+    target_file = next((p for p in candidate_paths if p.is_file()), None)
+    result: dict[str, Any] = {
+        "steps": 0,
+        "current_context_tokens": 0,
+        "input_tokens": 0,
+        "cache_write_tokens": 0,
+        "cache_read_tokens": 0,
+        "output_tokens": 0,
+        "duration_seconds": 0.0,
+        "cost_usd": 0.0,
+        "started_at": None,
+        "last_active_at": None,
+        "model": "gemini",
+        "tool_calls_breakdown": {},
+    }
+    if not target_file:
+        return result
+
+    usage_keys = (
+        "prompt_tokens",
+        "input_tokens",
+        "cache_write_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_tokens",
+        "cache_read_input_tokens",
+        "cached_input_tokens",
+        "cached_content_token_count",
+        "completion_tokens",
+        "output_tokens",
+        "candidates_token_count",
+    )
+
+    try:
+        steps = 0
+        has_explicit_usage = False
+        billed_in = 0
+        billed_cw = 0
+        billed_cr = 0
+        billed_out = 0
+        heur_in = 0
+        heur_out = 0
+        last_window_tokens = 0
+        model_name = "gemini"
+        timestamps: list[float] = []
+        iso_timestamps: list[str] = []
+        tool_counts: dict[str, int] = {}
+
+        with target_file.open("r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                line_str = line.strip()
+                if not line_str:
+                    continue
+                try:
+                    data = json.loads(line_str)
+                except Exception:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+
+                steps += 1
+                if isinstance(data.get("model"), str) and data["model"].strip():
+                    model_name = data["model"].strip()
+
+                raw_ts = data.get("created_at")
+                if isinstance(raw_ts, str) and raw_ts.strip():
+                    iso_timestamps.append(raw_ts.strip())
+                    parsed_ts = parse_iso_timestamp(raw_ts)
+                    if parsed_ts is not None:
+                        timestamps.append(parsed_ts)
+
+                raw_usage = data.get("usage") or data.get("token_usage")
+                usage_src: Mapping[str, Any] | None = None
+                if isinstance(raw_usage, Mapping) and any(
+                    raw_usage.get(k) is not None for k in usage_keys
+                ):
+                    usage_src = raw_usage
+                elif any(data.get(k) is not None for k in usage_keys):
+                    usage_src = data
+
+                if usage_src is not None:
+                    has_explicit_usage = True
+                    in_t = int(usage_src.get("prompt_tokens") or usage_src.get("input_tokens") or 0)
+                    cw_t = int(
+                        usage_src.get("cache_write_tokens")
+                        or usage_src.get("cache_creation_input_tokens")
+                        or 0
+                    )
+                    cr_t = int(
+                        usage_src.get("cache_read_tokens")
+                        or usage_src.get("cached_input_tokens")
+                        or usage_src.get("cache_read_input_tokens")
+                        or usage_src.get("cached_content_token_count")
+                        or 0
+                    )
+                    out_t = int(
+                        usage_src.get("completion_tokens")
+                        or usage_src.get("output_tokens")
+                        or usage_src.get("candidates_token_count")
+                        or 0
+                    )
+                    billed_in += in_t
+                    billed_cw += cw_t
+                    billed_cr += cr_t
+                    billed_out += out_t
+                    step_window = in_t + cw_t + cr_t
+                    if step_window > 0:
+                        last_window_tokens = step_window
+                else:
+                    step_type = str(data.get("type") or "")
+                    content = str(data.get("content") or "")
+                    thinking = str(data.get("thinking") or "")
+                    if step_type in ("USER_INPUT", "SYSTEM_MESSAGE"):
+                        heur_in += max(1, len(content) // 4)
+                    elif step_type == "PLANNER_RESPONSE":
+                        heur_out += max(1, (len(content) + len(thinking)) // 4)
+
+                for tc in data.get("tool_calls") or []:
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") or {}
+                    tool_name = (
+                        (fn.get("name") if isinstance(fn, dict) else None)
+                        or tc.get("name")
+                        or "unknown_tool"
+                    )
+                    tool_counts[str(tool_name)] = tool_counts.get(str(tool_name), 0) + 1
+                    args = (
+                        (fn.get("arguments") if isinstance(fn, dict) else None)
+                        or tc.get("args")
+                        or ""
+                    )
+                    heur_in += len(str(args)) // 4
+
+        final_in = billed_in if has_explicit_usage else heur_in
+        final_cw = billed_cw if has_explicit_usage else 0
+        final_cr = billed_cr if has_explicit_usage else 0
+        final_out = billed_out if has_explicit_usage else heur_out
+        context_window = (
+            last_window_tokens if has_explicit_usage else min(heur_in + heur_out, 200_000)
+        )
+
+        active_secs = 0.0
+        if len(timestamps) >= 2:
+            for idx in range(1, len(timestamps)):
+                delta = timestamps[idx] - timestamps[idx - 1]
+                if 0.0 <= delta <= 1800.0:
+                    active_secs += delta
+            if active_secs == 0.0:
+                active_secs = max(0.0, timestamps[-1] - timestamps[0])
+
+        cost_usd = (
+            final_in * 1.25 + final_cw * 1.25 + final_cr * 0.3125 + final_out * 5.0
+        ) / 1_000_000.0
+
+        result.update(
+            {
+                "steps": steps,
+                "current_context_tokens": context_window,
+                "input_tokens": final_in,
+                "cache_write_tokens": final_cw,
+                "cache_read_tokens": final_cr,
+                "output_tokens": final_out,
+                "duration_seconds": round(active_secs, 1),
+                "cost_usd": round(cost_usd, 4),
+                "started_at": iso_timestamps[0] if iso_timestamps else None,
+                "last_active_at": iso_timestamps[-1] if iso_timestamps else None,
+                "model": model_name,
+                "tool_calls_breakdown": tool_counts,
+            }
+        )
+    except Exception as e:
+        logger.debug("Failed extracting conversation turn metrics: %s", e)
+
+    return result
+
+
 def extract_command_prefix(command: str) -> str:
     """Extract the leading executable prefix from a single-line or multiline command string."""
     if not command or not command.strip():
@@ -1677,31 +1946,368 @@ def extract_denied_permission(
     return perm_kind, target
 
 
+_UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+_SCRATCH_MARKERS: tuple[str, ...] = (
+    "/.gemini/antigravity/brain/",
+    "/.gemini/antigravity-cli/brain/",
+    "/scratch/",
+)
+_SHELL_METACHAR_RE = re.compile(r"(?:\|\||&&|[|;><`\n\r]|\$\(|<<|\b[12]>&[12]\b)")
+_INLINE_SCRIPT_RE = re.compile(
+    r"(?:^|\s)(?:python3?|bash|sh|zsh)\s+-[A-Za-z]*c\b|(?:^|\s)(?:node|perl|ruby)\s+-[A-Za-z]*e\b"
+)
+_FORGE_NUMERIC_ID_RE = re.compile(
+    r"(?:\b(?:gh|glab)\b.*?(?:\s[#!]\d+|\s\d{2,}\b|/(?:merge_requests|pulls|pipelines|jobs|runs|discussions|notes|issues)/\d+))"
+    r"|(?:\b\d{5,}\b)"
+)
+_DENIED_BINARIES: frozenset[str] = frozenset({"sudo", "curl", "wget", "eval"})
+_SUBCOMMAND_CLIS: frozenset[str] = frozenset(
+    {"gh", "glab", "git", "uv", "cargo", "npm", "pnpm", "docker", "kubectl", "terraform"}
+)
+_SAFE_SYSTEM_PATH_PREFIXES: tuple[str, ...] = (
+    "/opt/",
+    "/usr/",
+    "/bin/",
+    "/sbin/",
+    "/Library/",
+    "/System/",
+    "/tmp",
+    "/private/tmp",
+    "/dev/",
+)
+_SAFE_HOME_CACHE_DIRS: tuple[str, ...] = (
+    ".gradle",
+    ".cache",
+    ".local",
+    ".cargo",
+    ".rustup",
+    ".npm",
+    ".nvm",
+    ".pyenv",
+    ".uv",
+    ".terraform.d",
+    ".m2",
+    ".ivy2",
+    ".android",
+    ".pub-cache",
+)
+
+
+def _path_belongs_to_foreign_repo(path_str: str, repo_root: Path | None) -> bool:
+    """Return `True` if `path_str` is an absolute path pointing into a different repository."""
+    if repo_root is None:
+        return False
+    cleaned = path_str.strip().strip("\"'").rstrip("/")
+    if not cleaned.startswith("/"):
+        return False
+
+    repo_paths = normalize_repo_paths(repo_root)
+    candidates = {cleaned}
+    with contextlib.suppress(OSError):
+        candidates.add(str(Path(cleaned).resolve()).rstrip("/"))
+    if any(c == rp or c.startswith(f"{rp}/") for c in candidates for rp in repo_paths):
+        return False
+
+    # Any sibling directory under the same workspace parent (e.g. `.../Code/<other>`) is foreign
+    parent_paths = [
+        p
+        for p in normalize_repo_paths(repo_root.parent)
+        if p not in {"", "/", "/tmp", "/private/tmp", "/Users", "/home"}
+    ]
+    if any(c.startswith(f"{pp}/") for c in candidates for pp in parent_paths):
+        return True
+
+    if any(cleaned == p.rstrip("/") or cleaned.startswith(p) for p in _SAFE_SYSTEM_PATH_PREFIXES):
+        return False
+
+    home_str = str(Path.home()).rstrip("/")
+    for cand in candidates:
+        if home_str and cand.startswith(f"{home_str}/"):
+            rel_home = cand[len(home_str) + 1 :]
+            top_seg = rel_home.split("/", 1)[0]
+            if top_seg in _SAFE_HOME_CACHE_DIRS:
+                return False
+        m_user_home = re.match(r"^/(?:Users|home)/[^/]+/([^/]+)(?:/(.*))?$", cand)
+        if m_user_home:
+            top_seg = m_user_home.group(1)
+            rest_seg = m_user_home.group(2) or ""
+            if top_seg in _SAFE_HOME_CACHE_DIRS:
+                return False
+            if top_seg == "Library" and rest_seg.startswith(("Android/", "Developer/", "Caches/")):
+                return False
+
+    return True
+
+
+def _command_references_foreign_repo(command_str: str, repo_root: Path | None) -> bool:
+    """Return `True` if any path argument inside `command_str` points into another repository."""
+    if repo_root is None:
+        return False
+    try:
+        tokens = shlex.split(command_str, posix=True)
+    except ValueError:
+        tokens = command_str.split()
+
+    for tok in tokens:
+        cand = tok
+        if "=" in tok and not tok.startswith("/"):
+            _, cand = tok.split("=", 1)
+        cand = cand.strip("\"'")
+        if cand.startswith("/") and _path_belongs_to_foreign_repo(cand, repo_root):
+            return True
+    return False
+
+
+def _is_one_off_command_target(inner: str) -> bool:
+    """Return `True` if `inner` contains UUIDs, scratch paths, pipes/redirects, `-c`, or IDs."""
+    if _UUID_RE.search(inner):
+        return True
+    if any(marker in inner for marker in _SCRATCH_MARKERS):
+        return True
+    if _SHELL_METACHAR_RE.search(inner):
+        return True
+    if _INLINE_SCRIPT_RE.search(inner):
+        return True
+    if _FORGE_NUMERIC_ID_RE.search(inner):
+        return True
+    return len(inner) > 96
+
+
+def extract_clean_command_prefix(command: str) -> str:
+    """Extract a clean, prefix-matchable command or subcommand (`gh pr view`, `python3`)."""
+    first_segment = re.split(r"(?:\|\||&&|[|;><\n\r])", command, maxsplit=1)[0].strip()
+    if not first_segment:
+        return ""
+
+    binary = extract_command_prefix(first_segment)
+    if not binary:
+        return ""
+    base_name = Path(binary).name
+    if base_name in _DENIED_BINARIES:
+        return ""
+    if base_name == "rm":
+        return ""
+
+    try:
+        tokens = shlex.split(first_segment, posix=True)
+    except ValueError:
+        tokens = first_segment.split()
+
+    # Locate binary position after leading KEY=VAL / env tokens
+    bin_idx = 0
+    while bin_idx < len(tokens):
+        tok = tokens[bin_idx]
+        if tok == "env" or (
+            "=" in tok and not tok.startswith("-") and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok)
+        ):
+            bin_idx += 1
+            continue
+        break
+
+    if bin_idx >= len(tokens):
+        return binary
+
+    if base_name not in _SUBCOMMAND_CLIS:
+        return binary
+
+    prefix_parts = [binary]
+    max_sub_tokens = 2 if base_name in {"gh", "glab"} else 1
+    for sub_added, tok in enumerate(tokens[bin_idx + 1 :]):
+        if sub_added >= max_sub_tokens:
+            break
+        if (
+            not tok
+            or tok == "*"
+            or tok.startswith("-")
+            or "/" in tok
+            or "." in tok
+            or ":" in tok
+            or not re.match(r"^[a-z][a-z0-9_-]*$", tok)
+        ):
+            break
+        prefix_parts.append(tok)
+
+    return " ".join(prefix_parts)
+
+
+def sanitize_agy_allow_rule(
+    rule: str,
+    repo_root: Path | None = None,
+    *,
+    isolate_repo: bool = True,
+    rewrite_tainted_commands: bool = True,
+) -> list[str]:
+    """Validate and normalize an Antigravity `permissions.allow` rule into prefix-matchable form.
+
+    Returns `[]` when the rule should be pruned (cross-repo path, UUID/scratch file rule,
+    wildcard, or denied command), or one or more clean rules.
+    """
+    cleaned = rule.strip()
+    if not cleaned or cleaned in {
+        "command(*)",
+        "write_file(*)",
+        "unsandboxed(*)",
+        "command(read_file(*))",
+    }:
+        return []
+
+    m = re.match(r"^([a-zA-Z0-9_]+)\((.*)\)$", cleaned, re.DOTALL)
+    if not m:
+        return []
+    kind = m.group(1).strip()
+    inner = m.group(2).strip()
+    if not inner:
+        return []
+
+    if kind == "write_file":
+        if not inner.startswith("/") or "/*" in inner or inner == "*":
+            return []
+        if _UUID_RE.search(inner) or any(marker in inner for marker in _SCRATCH_MARKERS):
+            return []
+        if isolate_repo and repo_root is not None:
+            repo_paths = normalize_repo_paths(repo_root)
+            norm_inner = inner.rstrip("/")
+            if not any(norm_inner == rp or norm_inner.startswith(f"{rp}/") for rp in repo_paths):
+                return []
+        return [f"write_file({inner})"]
+
+    if kind == "read_file":
+        if _UUID_RE.search(inner) or any(marker in inner for marker in _SCRATCH_MARKERS):
+            return []
+        if inner == "*":
+            return [] if isolate_repo else ["read_file(*)"]
+        if (
+            isolate_repo
+            and repo_root is not None
+            and _path_belongs_to_foreign_repo(inner, repo_root)
+        ):
+            return []
+        return [f"read_file({inner})"]
+
+    if kind == "read_url":
+        if _UUID_RE.search(inner) or "\n" in inner or "\r" in inner:
+            return []
+        return [f"read_url({inner})"]
+
+    if kind in ("command", "unsandboxed"):
+        base_inner = inner[:-2].strip() if inner.endswith(" *") else inner
+        if not base_inner or base_inner == "*":
+            return []
+        if (
+            isolate_repo
+            and repo_root is not None
+            and _command_references_foreign_repo(base_inner, repo_root)
+        ):
+            return []
+        lead_bin = extract_command_prefix(base_inner)
+        if Path(lead_bin).name in _DENIED_BINARIES or base_inner.startswith("rm -rf"):
+            return []
+        if _is_one_off_command_target(base_inner):
+            if not rewrite_tainted_commands:
+                return []
+            clean_prefix = extract_clean_command_prefix(base_inner)
+            if not clean_prefix:
+                return []
+            if (
+                isolate_repo
+                and repo_root is not None
+                and _command_references_foreign_repo(clean_prefix, repo_root)
+            ):
+                return []
+            return [f"{kind}({clean_prefix})", f"{kind}({clean_prefix} *)"]
+        return [cleaned]
+
+    if _UUID_RE.search(inner) or any(marker in inner for marker in _SCRATCH_MARKERS):
+        return []
+    return [cleaned]
+
+
+def sanitize_agy_settings_file(
+    settings_file: Path,
+    repo_root: Path | None = None,
+    *,
+    isolate_repo: bool = True,
+) -> int:
+    """Sanitize `.daemon/agy-settings.json` in place, returning count of pruned/rewritten rules."""
+    if not settings_file.is_file():
+        return 0
+
+    inferred_root = repo_root
+    if inferred_root is None and settings_file.parent.name == ".daemon":
+        inferred_root = settings_file.parent.parent
+
+    try:
+        raw = json.loads(settings_file.read_text(encoding="utf-8"))
+    except Exception:
+        return 0
+    if not isinstance(raw, dict):
+        return 0
+
+    pruned_or_rewritten = 0
+    if isolate_repo and inferred_root is not None:
+        expected_ws = list(dict.fromkeys([str(inferred_root), str(inferred_root.resolve())]))
+        if settings_file.name == "agy-settings.json":
+            expected_ws = [str(inferred_root.resolve())]
+        old_ws = raw.get("trustedWorkspaces")
+        if isinstance(old_ws, list):
+            foreign_ws = [w for w in old_ws if str(w) not in set(expected_ws)]
+            pruned_or_rewritten += len(foreign_ws)
+        raw["trustedWorkspaces"] = expected_ws
+
+    perms = raw.get("permissions")
+    if isinstance(perms, dict):
+        old_allow = perms.get("allow")
+        if isinstance(old_allow, list):
+            new_allow: list[str] = []
+            for entry in old_allow:
+                if not isinstance(entry, str):
+                    pruned_or_rewritten += 1
+                    continue
+                sanitized = sanitize_agy_allow_rule(
+                    entry,
+                    inferred_root,
+                    isolate_repo=isolate_repo,
+                    rewrite_tainted_commands=True,
+                )
+                if sanitized != [entry.strip()]:
+                    pruned_or_rewritten += 1
+                for s_rule in sanitized:
+                    if s_rule not in new_allow:
+                        new_allow.append(s_rule)
+            perms["allow"] = new_allow
+
+        old_ask = perms.get("ask")
+        if isinstance(old_ask, list):
+            perms["ask"] = [
+                a
+                for a in old_ask
+                if a not in ("command(*)", "write_file(*)", "read_file(*)", "unsandboxed(*)")
+            ]
+
+    try:
+        tmp_path = settings_file.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+        tmp_path.replace(settings_file)
+    except OSError as exc:
+        logger.debug("Could not write sanitized settings to %s: %s", settings_file, exc)
+
+    return pruned_or_rewritten
+
+
 def _is_rule_safe_to_import_for_repo(rule: str, repo_root: Path) -> bool:
     """Return `True` if a global `settings.json` allow rule is safe to inherit for `repo_root`."""
     cleaned = rule.strip()
-    if not cleaned or cleaned == "command(read_file(*))" or cleaned == "command(*)":
+    if not cleaned or cleaned.startswith("write_file("):
         return False
-    # Never inherit write_file(...) rules from global settings across repos
-    if cleaned.startswith("write_file("):
-        return False
-    if cleaned.startswith("read_file(") and cleaned.endswith(")"):
-        inner = cleaned[len("read_file(") : -1].strip().rstrip("/")
-        if inner == "*" or not inner:
-            return False
-        repo_paths = normalize_repo_paths(repo_root)
-        if any(inner == rp or inner.startswith(f"{rp}/") for rp in repo_paths):
-            return True
-        # Allow system/cache/tmp paths (e.g. ~/.gradle, /private/tmp/...), but do not inherit
-        # read_file(...) rules pointing directly into sibling repositories under parent dir.
-        code_parent = str(repo_root.resolve().parent).rstrip("/")
-        if (
-            code_parent
-            and code_parent not in ("", "/", str(Path.home()).rstrip("/"))
-            and inner.startswith(f"{code_parent}/")
-        ):
-            return False
-    return True
+    sanitized = sanitize_agy_allow_rule(
+        cleaned,
+        repo_root,
+        isolate_repo=True,
+        rewrite_tainted_commands=False,
+    )
+    return sanitized == [cleaned]
 
 
 def initialize_baseline_permissions(
@@ -1762,8 +2368,10 @@ def initialize_baseline_permissions(
         data["toolPermission"] = "proceed-in-sandbox"
 
         # 2. Add repo paths to trustedWorkspaces (strictly scoped when isolate_repo=True)
-        repo_ws_entries = list(
-            dict.fromkeys([str(resolved_repo_root), str(resolved_repo_root.resolve())])
+        repo_ws_entries = (
+            [str(resolved_repo_root.resolve())]
+            if isolate_repo and resolved_settings.name == "agy-settings.json"
+            else list(dict.fromkeys([str(resolved_repo_root), str(resolved_repo_root.resolve())]))
         )
         if isolate_repo:
             data["trustedWorkspaces"] = repo_ws_entries
@@ -1778,24 +2386,23 @@ def initialize_baseline_permissions(
         ask_list: list[str] = perms.setdefault("ask", [])
         deny_list: list[str] = perms.setdefault("deny", [])
 
-        # 3. Remove dangerous blanket wildcards and unsupported globs
+        # 3. Remove dangerous blanket wildcards, cross-repo paths, and one-off tainted rules
         if "command(*)" in allow_list:
             allow_list.remove("command(*)")
             logger.info("Removed blanket 'command(*)' from allowlist.")
 
-        repo_paths = normalize_repo_paths(resolved_repo_root)
         cleaned_allow: list[str] = []
         for r in allow_list:
-            if r.startswith("write_file("):
-                if not r.startswith("write_file(/") or "/*" in r or r == "write_file(*)":
-                    continue
-                if isolate_repo and r.endswith(")"):
-                    target_w = r[len("write_file(") : -1].rstrip("/")
-                    if not any(
-                        target_w == rp or target_w.startswith(f"{rp}/") for rp in repo_paths
-                    ):
-                        continue
-            cleaned_allow.append(r)
+            if not isinstance(r, str):
+                continue
+            for norm_r in sanitize_agy_allow_rule(
+                r,
+                resolved_repo_root if isolate_repo else None,
+                isolate_repo=isolate_repo,
+                rewrite_tainted_commands=True,
+            ):
+                if norm_r not in cleaned_allow:
+                    cleaned_allow.append(norm_r)
         perms["allow"] = cleaned_allow
         allow_list = perms["allow"]
 
@@ -1842,10 +2449,15 @@ def add_allowed_rules(
     rules: list[str] | str,
     *,
     settings_file: Path | None = None,
+    repo_root: Path | None = None,
 ) -> None:
-    """Add verified rule(s) to permissions.allow in settings.json."""
+    """Add verified, sanitized rule(s) to permissions.allow in settings.json."""
     resolved_settings = SETTINGS_FILE if settings_file is None else settings_file
     rule_list = [rules] if isinstance(rules, str) else rules
+    is_repo_settings = resolved_settings.name == "agy-settings.json" or repo_root is not None
+    effective_repo = repo_root
+    if effective_repo is None and resolved_settings.parent.name == ".daemon":
+        effective_repo = resolved_settings.parent.parent
 
     try:
         data: dict[str, Any] = {}
@@ -1857,10 +2469,17 @@ def add_allowed_rules(
 
         perms = data.setdefault("permissions", {})
         allow_list: list[str] = perms.setdefault("allow", [])
-        for rule in rule_list:
-            if rule not in allow_list:
-                allow_list.append(rule)
-                logger.info("[+] Whitelisted rule: %s", rule)
+        for raw_rule in rule_list:
+            sanitized_rules = sanitize_agy_allow_rule(
+                raw_rule,
+                effective_repo if is_repo_settings else None,
+                isolate_repo=is_repo_settings,
+                rewrite_tainted_commands=True,
+            )
+            for rule in sanitized_rules:
+                if rule not in allow_list:
+                    allow_list.append(rule)
+                    logger.info("[+] Whitelisted rule: %s", rule)
 
         resolved_settings.parent.mkdir(parents=True, exist_ok=True)
         resolved_settings.write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -1950,20 +2569,40 @@ def whitelist_command_in_settings(
     perm_kind: str = "command",
     prefix_only: bool = False,
     settings_file: Path | None = None,
+    repo_root: Path | None = None,
 ) -> list[str]:
-    """Whitelist a command or its executable prefix in Antigravity `settings.json`."""
+    """Whitelist a clean executable/subcommand prefix in Antigravity `settings.json`."""
     kind = perm_kind if perm_kind in ("command", "unsandboxed") else "command"
     target = command_or_prefix.strip()
     if not target:
         return []
+    resolved_settings = SETTINGS_FILE if settings_file is None else settings_file
+    effective_repo = repo_root
+    if effective_repo is None and resolved_settings.parent.name == ".daemon":
+        effective_repo = resolved_settings.parent.parent
+    is_repo_isolated = resolved_settings.name == "agy-settings.json" or repo_root is not None
+
+    if is_repo_isolated and _command_references_foreign_repo(target, effective_repo):
+        return []
+
     if prefix_only:
         prefix = extract_command_prefix(target) or target.split()[0]
+        if Path(prefix).name in _DENIED_BINARIES:
+            return []
         rules = [f"{kind}({prefix})", f"{kind}({prefix} *)"]
+    elif _is_one_off_command_target(target):
+        clean_prefix = extract_clean_command_prefix(target)
+        if not clean_prefix:
+            return []
+        rules = [f"{kind}({clean_prefix})", f"{kind}({clean_prefix} *)"]
     else:
+        lead_bin = extract_command_prefix(target)
+        if Path(lead_bin).name in _DENIED_BINARIES or target.startswith("rm -rf"):
+            return []
         rules = [f"{kind}({target})"]
         if f"{kind}({target} *)" not in rules:
             rules.append(f"{kind}({target} *)")
-    add_allowed_rules(rules, settings_file=settings_file)
+    add_allowed_rules(rules, settings_file=settings_file, repo_root=repo_root)
     return rules
 
 

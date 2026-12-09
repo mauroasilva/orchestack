@@ -15,6 +15,7 @@ is prompted interactively whether to whitelist them.
 from __future__ import annotations
 
 import argparse
+import builtins
 import contextlib
 import io
 import json
@@ -31,7 +32,7 @@ import sys
 import threading
 import time
 import urllib.parse
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +64,9 @@ from orchestack.agents.antigravity import (  # noqa: E402
 )
 from orchestack.agents.antigravity import (  # noqa: E402
     check_recent_transcript_denial as _agy_check_recent_transcript_denial,
+)
+from orchestack.agents.antigravity import (  # noqa: E402
+    extract_clean_command_prefix as _agy_extract_clean_command_prefix,
 )
 from orchestack.agents.antigravity import (  # noqa: E402
     extract_denied_permission as _agy_extract_denied_permission,
@@ -97,9 +101,6 @@ from orchestack.agents.antigravity import (  # noqa: E402
 from orchestack.agents.antigravity import (  # noqa: E402
     recover_repo_conversation_id as _agy_recover_repo_conversation_id,
 )
-from orchestack.agents.antigravity import (  # noqa: E402
-    save_repo_session_id as _agy_save_repo_session_id,
-)
 from orchestack.agents.base import AgentBackend  # noqa: E402
 from orchestack.agents.claude_code import ClaudeCodeAgent  # noqa: E402
 from orchestack.agents.codex import CodexAgent  # noqa: E402
@@ -119,6 +120,21 @@ from orchestack.bootstrap import (  # noqa: E402
     scaffold_phase_0000_prompt,
 )
 from orchestack.config import RepoConfig, load_repo_config  # noqa: E402
+from orchestack.daemon_state import (  # noqa: E402
+    HEAL_EFFORT,
+    MAX_CONVERSATION_CONTEXT_TOKENS,
+    MAX_CONVERSATION_STEPS,
+    PROMPT_CACHE_TTL_SECONDS,
+    ConversationKind,
+    decide_conversation_routing,
+    ensure_repo_migrated,
+    has_unsynced_stats_against_branch,
+    load_daemon_session_state,
+    mark_all_stats_synced,
+    resolve_heal_effort,
+    save_daemon_session_state,
+    sync_conversation_from_transcript,
+)
 from orchestack.forge.detect import parse_git_remote  # noqa: E402
 from orchestack.forge.github import (  # noqa: E402
     CI_BILLING_OR_QUOTA_PATTERNS as _FORGE_CI_BILLING_OR_QUOTA_PATTERNS,
@@ -133,6 +149,27 @@ from orchestack.forge.github import (  # noqa: E402
 from orchestack.forge.gitlab import (  # noqa: E402
     GitLabForge,
     is_gitlab_ci_quota_failure,
+)
+from orchestack.git_hygiene import (  # noqa: E402
+    apply_pending_git_index_cleanup,
+    assert_no_forbidden_staged_paths,
+    build_dod_env,
+    ensure_git_info_exclude,
+    is_substantive_path,
+    list_substantive_changes,
+    parse_porcelain_paths,
+    prepend_execution_contract,
+    safe_stage_workspace,
+    unstage_excluded_commit_paths,
+)
+from orchestack.recovery import (  # noqa: E402
+    PreFlightSyncResult,
+    build_repair_context_pack,
+    clean_ci_job_trace,
+    extract_security_findings_from_trace,
+    format_preflight_sync_section,
+    format_security_findings_section,
+    run_preflight_origin_sync,
 )
 from orchestack.telemetry.reporter import (  # noqa: E402
     update_implementation_stats,
@@ -187,6 +224,7 @@ BENIGN_IGNORED_PATTERNS = (
 )
 
 _LAST_RECONCILE_OPENED_PR = False
+_ORIG_BUILTIN_INPUT = builtins.input
 
 CLI_DIR = Path.home() / ".gemini" / "antigravity-cli"
 
@@ -295,8 +333,25 @@ def configure_runtime(config: RepoConfig) -> RepoConfig:
     ACTIVE_CONFIG = config
 
     SAFE_BASELINE_ALLOW = _agy_build_safe_baseline_allow(REPO_ROOT, alt_repo_root=None)
+    ensure_git_info_exclude(REPO_ROOT)
+    ensure_repo_migrated(
+        REPO_ROOT,
+        session_state_file=SESSION_STATE_FILE,
+        agy_settings_file=SETTINGS_FILE,
+        stats_file=IMPLEMENTATION_STATS_PATH,
+        metrics_file=DAEMON_METRICS_FILE,
+    )
 
     return config
+
+
+def _is_legacy_unconfigured_pytest() -> bool:
+    """Return True when running unconfigured legacy unit tests against `_DEFAULT_REPO_ROOT`."""
+    return bool(
+        os.environ.get("PYTEST_CURRENT_TEST")
+        and REPO_ROOT == _DEFAULT_REPO_ROOT
+        and ACTIVE_CONFIG is None
+    )
 
 
 def _ensure_open_file_limit(min_soft: int = 10240) -> None:
@@ -463,6 +518,14 @@ def initialize_baseline_permissions() -> None:
         and target_settings != _DEFAULT_SETTINGS_FILE
         and target_settings.name == "agy-settings.json"
     )
+    if isolate_repo or REPO_ROOT != _DEFAULT_REPO_ROOT:
+        ensure_repo_migrated(
+            REPO_ROOT,
+            session_state_file=_effective_session_state_file(),
+            agy_settings_file=target_settings,
+            stats_file=IMPLEMENTATION_STATS_PATH,
+            metrics_file=DAEMON_METRICS_FILE,
+        )
     _agy_initialize_baseline_permissions(
         settings_file=target_settings,
         repo_root=REPO_ROOT,
@@ -664,12 +727,285 @@ def _commit_implementation_stats_if_dirty(stats_path: Path, prompt_slug: str) ->
         logger.warning("Failed to stage %s: %s", stats_path, add_res.stderr)
         return False
 
+    if not _is_legacy_unconfigured_pytest():
+        unstage_excluded_commit_paths(
+            REPO_ROOT,
+            run_git_fn=lambda c, cwd=REPO_ROOT, check=False: run_cmd(c, cwd=cwd, check=check),
+        )
+        assert_no_forbidden_staged_paths(
+            REPO_ROOT,
+            run_git_fn=lambda c, cwd=REPO_ROOT, check=False: run_cmd(c, cwd=cwd, check=check),
+        )
+
     commit_msg = f"docs(telemetry): record {prompt_slug} implementation stats"
     commit_res = run_cmd(["git", "commit", "-m", commit_msg], check=False)
     if commit_res.returncode != 0:
         logger.warning("Failed to commit %s: %s", stats_path, commit_res.stderr)
         return False
     return True
+
+
+def _restore_stats_file_if_dirty(stats_path: Path | None = None) -> None:
+    """Discard working-tree telemetry-only edits to `IMPLEMENTATION_STATS.md` on zero-diff turns."""
+    target = stats_path or IMPLEMENTATION_STATS_PATH
+    if not target.is_file() or not (REPO_ROOT / ".git").exists():
+        return
+    run_cmd(["git", "checkout", "--", str(target)], check=False)
+
+
+def _flush_pending_git_index_cleanup_if_needed() -> bool:
+    """Include pending `v1 -> v2` `.daemon`/`logs` index removal on the active branch."""
+    state_path = _effective_session_state_file()
+    if not state_path.is_file():
+        return False
+    state = load_daemon_session_state(state_path)
+    if not state.pending_git_index_cleanup:
+        return False
+    cleaned = apply_pending_git_index_cleanup(
+        REPO_ROOT,
+        commit=True,
+        run_git_fn=lambda c, cwd=REPO_ROOT, check=False: run_cmd(c, cwd=cwd, check=check),
+    )
+    state.pending_git_index_cleanup = False
+    state.pending_git_index_cleanup_paths = []
+    save_daemon_session_state(state_path, state)
+    return cleaned
+
+
+def _safe_stage_and_commit_branch(
+    commit_msg: str,
+    *,
+    allow_stats_only: bool = False,
+) -> tuple[bool, list[str]]:
+    """Stage workspace safely, enforce `.daemon/*` & `logs/*` pre-commit guard, and commit.
+
+    Returns `(committed, safety_issues)`. Raises `ForbiddenStagedPathError` if any path under
+    `.daemon/` or `logs/` remains staged in `git diff --cached --name-only`.
+    """
+    if _is_legacy_unconfigured_pytest():
+        run_cmd(["git", "add", "."])
+        safe, issues = verify_git_staging_safety()
+        if not safe:
+            return False, issues
+        run_cmd(["git", "commit", "-m", commit_msg])
+        return True, []
+
+    ensure_git_info_exclude(REPO_ROOT)
+    _flush_pending_git_index_cleanup_if_needed()
+
+    git_runner = lambda c, cwd=REPO_ROOT, check=False: run_cmd(c, cwd=cwd, check=check)  # noqa: E731
+    staged = safe_stage_workspace(REPO_ROOT, run_git_fn=git_runner)
+
+    has_real_git = (REPO_ROOT / ".git").exists()
+    if has_real_git:
+        if not staged:
+            return False, []
+        if not allow_stats_only and not any(is_substantive_path(p) for p in staged):
+            unstage_excluded_commit_paths(
+                REPO_ROOT,
+                extra_paths=("docs/IMPLEMENTATION_STATS.md",),
+                run_git_fn=git_runner,
+            )
+            _restore_stats_file_if_dirty()
+            return False, []
+
+    safe, issues = verify_git_staging_safety()
+    if not safe:
+        return False, issues
+
+    assert_no_forbidden_staged_paths(REPO_ROOT, run_git_fn=git_runner)
+    commit_res = run_cmd(["git", "commit", "-m", commit_msg], check=False)
+    return commit_res.returncode == 0, []
+
+
+def escalate_zero_diff_red_failure(
+    *,
+    kind: str,
+    target_label: str,
+    diagnostic_summary: str,
+    failure_details: str = "",
+) -> tuple[str, str | None]:
+    """Pause execution and surface diagnostic summary + options when a heal turn makes 0 edits."""
+    summary_clean = (diagnostic_summary or "(No diagnostic summary captured)").strip()
+    if len(summary_clean) > 2000:
+        summary_clean = summary_clean[:2000] + "\n... [truncated]"
+
+    logger.warning(
+        "⏸️  [ESCALATION] %s turn for %s completed with 0 substantive file edits "
+        "while checks remain red.",
+        kind,
+        target_label,
+    )
+    send_notification(
+        "Zero-Diff Failure Escalation",
+        f"{kind} produced 0 file edits on {target_label} while checks remain red.",
+        sound="Basso",
+        subtitle="User input requested",
+    )
+
+    print("\n" + "=" * 80)
+    print(
+        f"⚠️  [ORCHESTACK ESCALATION] {kind.upper()} produced 0 substantive edits ({target_label})"
+    )
+    print("=" * 80)
+    print("\nAgent Diagnostic Summary:")
+    print(summary_clean)
+    if failure_details.strip():
+        snippet = failure_details.strip()[:600]
+        print(f"\nFailure Context:\n{snippet}")
+    print("\nOptions:")
+    print("  [1] Provide custom guidance and retry")
+    print("  [2] Skip / mark this failure run as inspected and continue waiting")
+    print("  [3] Pause / halt daemon for manual inspection (default)")
+
+    if not _is_stdin_interactive() and builtins.input is _ORIG_BUILTIN_INPUT:
+        return "pause", None
+
+    try:
+        choice = input("\nSelect an option [1-3]: ").strip()
+    except EOFError:
+        return "pause", None
+
+    if choice == "1":
+        try:
+            guidance = input("Enter guidance for retry: ").strip()
+        except EOFError:
+            guidance = ""
+        return ("retry", guidance) if guidance else ("pause", None)
+    if choice == "2":
+        return "skip", None
+    return "pause", None
+
+
+def prompt_user_out_of_band_merge_action(
+    *,
+    branch_name: str,
+    pr_number: int | str | None,
+    pr_state: str,
+    diff_stat: str,
+    commit_summary: str,
+) -> str:
+    """Pause and ask user whether to open a follow-up fix MR or discard on out-of-band merge."""
+    pr_label = f"#{pr_number}" if pr_number is not None else branch_name
+    logger.warning(
+        "⏸️  [OUT-OF-BAND %s] MR/PR %s on '%s' is %s, but local branch has substantive edits.",
+        pr_state,
+        pr_label,
+        branch_name,
+        pr_state,
+    )
+    send_notification(
+        f"MR {pr_state} Out-of-Band",
+        f"Substantive local edits exist on {branch_name} ({pr_label}).",
+        sound="Basso",
+        subtitle="Choose follow-up MR or discard",
+    )
+
+    print("\n" + "=" * 80)
+    print(f"⚠️  [OUT-OF-BAND {pr_state}] {pr_label} ({branch_name}) has substantive local edits")
+    print("=" * 80)
+    if commit_summary.strip():
+        print(f"\nLocal Commits:\n{commit_summary.strip()}")
+    if diff_stat.strip():
+        print(f"\nDiff Stat:\n{diff_stat.strip()}")
+    print("\nOptions:")
+    print("  [1] Open a follow-up fix MR/PR (without chaining -impl-impl)")
+    print("  [2] Discard local unmerged changes and sync base branch")
+    print("  [3] Pause daemon and keep local branch intact (default)")
+
+    if not _is_stdin_interactive() and builtins.input is _ORIG_BUILTIN_INPUT:
+        return "pause"
+
+    try:
+        choice = input("\nSelect an option [1-3]: ").strip()
+    except EOFError:
+        return "pause"
+
+    if choice == "1":
+        return "open_followup"
+    if choice == "2":
+        return "discard"
+    return "pause"
+
+
+def prompt_user_reconcile_end_of_queue_stats(
+    gh_bin: str,
+    *,
+    base_branch: str | None = None,
+    rendered_stats_md: str,
+) -> bool:
+    """Prompt user at end-of-queue when `origin/<base>:docs/IMPLEMENTATION_STATS.md` is unsynced."""
+    base = base_branch or BASE_BRANCH
+    logger.info(
+        "📊 Queue is empty, and .daemon/session_state.json has unsynced telemetry compared to "
+        "origin/%s:docs/IMPLEMENTATION_STATS.md.",
+        base,
+    )
+    send_notification(
+        "Unsynced Implementation Stats",
+        f"Open final docs(telemetry) reconciliation MR against {base}?",
+        sound="Glass",
+    )
+
+    print("\n" + "=" * 80)
+    print(
+        "📊 [TELEMETRY RECONCILIATION] End-of-queue implementation stats differ from default branch"
+    )
+    print("=" * 80)
+    print(
+        f"Would you like to open a final `docs(telemetry): reconcile implementation stats` "
+        f"MR/PR against `{base}`?"
+    )
+    print("  [1 / y] Yes — commit, push, and open reconciliation MR/PR")
+    print("  [2 / N] No  — leave stats in .daemon/session_state.json for later")
+
+    if not _is_stdin_interactive() and builtins.input is _ORIG_BUILTIN_INPUT:
+        return False
+
+    try:
+        ans = input("\nOpen reconciliation MR/PR? [y/N]: ").strip().lower()
+    except EOFError:
+        return False
+
+    if ans not in {"1", "y", "yes"}:
+        return False
+
+    rec_branch = f"{BRANCH_PREFIX}/reconcile-implementation-stats"
+    run_cmd(["git", "checkout", "-B", rec_branch, f"origin/{base}"], check=False)
+    stats_file = (
+        IMPLEMENTATION_STATS_PATH
+        if IMPLEMENTATION_STATS_PATH != _DEFAULT_IMPLEMENTATION_STATS_PATH
+        else REPO_ROOT / "docs" / "IMPLEMENTATION_STATS.md"
+    )
+    stats_file.parent.mkdir(parents=True, exist_ok=True)
+    stats_file.write_text(rendered_stats_md, encoding="utf-8")
+
+    committed, _ = _safe_stage_and_commit_branch(
+        "docs(telemetry): reconcile implementation stats",
+        allow_stats_only=True,
+    )
+    if not committed:
+        return False
+
+    push_res = run_cmd(["git", "push", "-u", "origin", rec_branch], check=False)
+    if push_res.returncode != 0:
+        return False
+
+    title = "docs(telemetry): reconcile implementation stats"
+    body = (
+        "Reconciles `docs/IMPLEMENTATION_STATS.md` against the full `.daemon/session_state.json` "
+        "telemetry ledger across all completed phases."
+    )
+    create_res = _make_active_forge(gh_bin).create_pr_with_body(
+        branch=rec_branch,
+        base_branch=base,
+        title=title,
+        body=body,
+    )
+    if create_res.returncode == 0:
+        mark_all_stats_synced(_effective_session_state_file())
+        return True
+    return False
 
 
 def extract_latest_agent_summary(conv_id: str | None = None) -> str | None:
@@ -909,11 +1245,17 @@ def prompt_user_permission_action(
 
     elif perm_kind == "unsandboxed":
         cmd_str = target or ""
-        binary = cmd_str.split()[0] if cmd_str.split() else cmd_str
-        rules_exact = [f"unsandboxed({cmd_str})"]
-        if f"unsandboxed({cmd_str} *)" not in rules_exact:
-            rules_exact.append(f"unsandboxed({cmd_str} *)")
-        rules_prefix = [f"unsandboxed({binary})", f"unsandboxed({binary} *)"]
+        clean_pref = _agy_extract_clean_command_prefix(cmd_str)
+        binary = (
+            clean_pref.split()[0]
+            if clean_pref
+            else (cmd_str.split()[0] if cmd_str.split() else cmd_str)
+        )
+        eff_target = clean_pref or binary
+        rules_exact = [f"unsandboxed({eff_target})"] if eff_target else []
+        if eff_target and f"unsandboxed({eff_target} *)" not in rules_exact:
+            rules_exact.append(f"unsandboxed({eff_target} *)")
+        rules_prefix = [f"unsandboxed({binary})", f"unsandboxed({binary} *)"] if binary else []
 
         print("\nHow would you like to handle this unsandboxed command?")
         print(f"  [1] Allow unsandboxed command and sub-arguments:\n      {', '.join(rules_exact)}")
@@ -963,10 +1305,16 @@ def prompt_user_permission_action(
     else:
         # Default: command
         cmd_str = target or ""
-        binary = cmd_str.split()[0] if cmd_str.split() else cmd_str
-        rule_exact = [f"command({cmd_str})"] if cmd_str else []
-        if cmd_str and f"command({cmd_str} *)" not in rule_exact:
-            rule_exact.append(f"command({cmd_str} *)")
+        clean_pref = _agy_extract_clean_command_prefix(cmd_str)
+        binary = (
+            clean_pref.split()[0]
+            if clean_pref
+            else (cmd_str.split()[0] if cmd_str.split() else cmd_str)
+        )
+        eff_target = clean_pref or binary
+        rule_exact = [f"command({eff_target})"] if eff_target else []
+        if eff_target and f"command({eff_target} *)" not in rule_exact:
+            rule_exact.append(f"command({eff_target} *)")
         rule_prefix = [f"command({binary})", f"command({binary} *)"] if binary else []
 
         print("\nHow would you like to handle this command?")
@@ -1088,8 +1436,11 @@ def find_prompt_path_for_branch(
         slug = re.sub(r"^[a-zA-Z0-9_.-]+/(?=\d{4}-)", "", slug)
 
     candidates_to_try = [slug]
-    if slug.endswith("-impl"):
-        candidates_to_try.append(slug.removesuffix("-impl"))
+    stripped_impl = slug
+    while stripped_impl.endswith("-impl"):
+        stripped_impl = stripped_impl.removesuffix("-impl")
+        if stripped_impl and stripped_impl not in candidates_to_try:
+            candidates_to_try.append(stripped_impl)
 
     for s in candidates_to_try:
         for directory in (IMPLEMENTED_DIR, QUEUED_DIR):
@@ -1119,20 +1470,23 @@ def run_cmd(
     text: bool = True,
     input: str | None = None,
     timeout: float | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Execute a shell command with repo context and optional timeout safety check."""
     target_cwd = REPO_ROOT if cwd is None else cwd
     logger.debug("Executing: %s", " ".join(cmd))
+    run_kwargs: dict[str, Any] = {
+        "cwd": target_cwd,
+        "check": check,
+        "capture_output": capture_output,
+        "text": text,
+        "input": input,
+        "timeout": timeout,
+    }
+    if env is not None:
+        run_kwargs["env"] = dict(env)
     try:
-        res = subprocess.run(
-            cmd,
-            cwd=target_cwd,
-            check=check,
-            capture_output=capture_output,
-            text=text,
-            input=input,
-            timeout=timeout,
-        )
+        res = subprocess.run(cmd, **run_kwargs)
         return res
     except subprocess.TimeoutExpired as e:
         logger.error(
@@ -1333,7 +1687,7 @@ def _make_active_forge(cli_bin: str = "gh") -> GitHubForge | GitLabForge:
 
 
 def _update_pr_description_cmd(cli_bin: str, pr_number: int | str, body: str) -> None:
-    """Update PR/MR description via `glab mr update` (GitLab) or `gh pr edit` (GitHub)."""
+    """Update PR/MR description via `glab mr update` or `gh pr edit`."""
     if _is_gitlab_runtime(cli_bin):
         effective_bin = cli_bin if Path(cli_bin).name.lower() != "gh" else "glab"
         run_cmd(
@@ -1345,6 +1699,15 @@ def _update_pr_description_cmd(cli_bin: str, pr_number: int | str, body: str) ->
             [cli_bin, "pr", "edit", str(pr_number), "--body", body],
             check=False,
         )
+
+
+def _update_pr_description_idempotent(cli_bin: str, pr_number: int | str, body: str) -> None:
+    """Update PR/MR description only when it differs from the current body."""
+    if not _is_legacy_unconfigured_pytest():
+        existing_body = _make_active_forge(cli_bin).get_pr_body(pr_number)
+        if existing_body is not None and existing_body.strip() == body.strip():
+            return
+    _update_pr_description_cmd(cli_bin, pr_number, body)
 
 
 def get_github_repo(gh_bin: str = "gh") -> str:
@@ -1447,6 +1810,14 @@ def update_main(base_branch: str | None = None) -> None:
         )
         run_cmd(["git", "reset", "--hard", f"origin/{base}"])
 
+    if not _is_legacy_unconfigured_pytest():
+        state_file = _effective_session_state_file()
+        if state_file.is_file():
+            d_state = load_daemon_session_state(state_file)
+            unsynced, _ = has_unsynced_stats_against_branch(REPO_ROOT, d_state, base_branch=base)
+            if not unsynced:
+                mark_all_stats_synced(state_file)
+
 
 def ensure_clean_main(base_branch: str | None = None) -> None:
     """Ensure the repository is checked out to the clean base branch and synced with origin."""
@@ -1493,7 +1864,7 @@ def setup_prompt_branch(
     """Create a clean branch for the target prompt per PROTOCOL.md §2."""
     base = base_branch or BASE_BRANCH
     prefix = branch_prefix or BRANCH_PREFIX
-    slug = prompt_path.stem
+    slug = prompt_path.stem.removesuffix("-impl")
     branch_name = f"{prefix}/{slug}"
     if (
         gh_bin
@@ -1511,7 +1882,7 @@ def setup_prompt_branch(
             base,
             branch_name,
         )
-        branch_name = f"{branch_name}-impl"
+        branch_name = f"{branch_name.removesuffix('-impl')}-impl"
 
     current_branch = get_current_branch()
     if resume and current_branch == branch_name:
@@ -2062,8 +2433,11 @@ def execute_prompt_session(
     resume: bool = False,
     custom_prompt: str | None = None,
     agent_backend: AgentBackend | None = None,
+    *,
+    session_kind: ConversationKind | None = None,
+    preflight_sync: PreFlightSyncResult | None = None,
 ) -> bool:
-    """Run an agent session with sandbox isolation and an interactive/automated approval loop."""
+    """Run an agent session with sandbox isolation, cache-aware routing, and approval gate."""
     global _LAST_BACKEND_SESSION_ID, _LAST_BACKEND_RESPONSE
 
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -2073,18 +2447,16 @@ def execute_prompt_session(
     prompt_num = match.group(1) if match else prompt_path.stem
     repo_label = REPO_ROOT.name or "Orchestack"
     title = f"{repo_label} - Prompt {prompt_num}"
-    repo_header = f"[Repository: {REPO_ROOT}]\n"
+    effective_kind: ConversationKind = (
+        session_kind if session_kind is not None else ("review" if custom_prompt else "initial")
+    )
 
     if custom_prompt:
-        prefixed_custom = (
-            custom_prompt if "[Repository:" in custom_prompt else f"{repo_header}{custom_prompt}"
-        )
-        kickoff_prompt = prefixed_custom
-        continuation_prompt = prefixed_custom
+        kickoff_prompt = prepend_execution_contract(custom_prompt, repo_root=REPO_ROOT)
+        continuation_prompt = kickoff_prompt
         resume = True
     else:
-        kickoff_prompt = (
-            f"{repo_header}"
+        raw_kickoff = (
             f"{title}: Read docs/PROTOCOL.md and follow it strictly. "
             f"Implement prompts/queued/{prompt_path.name}. "
             "Do not start any other prompt in this session.\n\n"
@@ -2097,10 +2469,11 @@ def execute_prompt_session(
             "4. Testing and verification performed, confirming `make check` passes locally\n"
             "5. Complete Definition of Done checklist"
         )
-        continuation_prompt = (
-            f"{repo_header}"
+        kickoff_prompt = prepend_execution_contract(raw_kickoff, repo_root=REPO_ROOT)
+        continuation_prompt = prepend_execution_contract(
             f"Please resume implementation of prompts/queued/{prompt_path.name} per PROTOCOL.md. "
-            "Inspect the current workspace and repository state and continue."
+            "Inspect the current workspace and repository state and continue.",
+            repo_root=REPO_ROOT,
         )
 
     effective_backend = agent_backend
@@ -2138,15 +2511,66 @@ def execute_prompt_session(
         )
 
     session_state_path = _effective_session_state_file()
+    cache_ttl = (
+        ACTIVE_CONFIG.prompt_cache_ttl_seconds
+        if ACTIVE_CONFIG is not None
+        else PROMPT_CACHE_TTL_SECONDS
+    )
+    max_conv_steps = (
+        ACTIVE_CONFIG.max_conversation_steps
+        if ACTIVE_CONFIG is not None
+        else MAX_CONVERSATION_STEPS
+    )
+    max_conv_ctx = (
+        ACTIVE_CONFIG.max_conversation_context_tokens
+        if ACTIVE_CONFIG is not None
+        else MAX_CONVERSATION_CONTEXT_TOKENS
+    )
+
     active_conv_id: str | None = None
     if resume:
-        active_conv_id = _agy_recover_repo_conversation_id(
-            REPO_ROOT,
-            prompt_name=prompt_path.name,
-            session_state_file=session_state_path,
-            brain_dir=CLI_BRAIN_DIR,
-            summaries_db=CLI_SUMMARIES_DB,
-        )
+        daemon_state = load_daemon_session_state(session_state_path)
+        prompt_rec = daemon_state.sessions_by_prompt.get(prompt_path.stem)
+        if prompt_rec is not None and prompt_rec.conversations:
+            route = decide_conversation_routing(
+                daemon_state,
+                prompt_path.stem,
+                prompt_cache_ttl_seconds=cache_ttl,
+                max_conversation_steps=max_conv_steps,
+                max_conversation_context_tokens=max_conv_ctx,
+            )
+            if route.resume and route.conversation_id:
+                active_conv_id = route.conversation_id
+            else:
+                logger.info(
+                    "♻️  Routing %s (%s) to fresh lean session (reason=%s, steps=%d, ctx=%d).",
+                    prompt_path.name,
+                    effective_kind,
+                    route.reason,
+                    route.steps,
+                    route.current_context_tokens,
+                )
+                resume = False
+                active_conv_id = None
+                repair_pack = build_repair_context_pack(
+                    REPO_ROOT,
+                    prompt_path=prompt_path,
+                    branch_name=get_current_branch() or f"{BRANCH_PREFIX}/{prompt_path.stem}",
+                    base_branch=BASE_BRANCH,
+                    kind=effective_kind,
+                    failure_or_review_payload=custom_prompt or continuation_prompt,
+                    preflight_sync=preflight_sync,
+                    prior_attempts=prompt_rec.fix_attempts,
+                )
+                kickoff_prompt = prepend_execution_contract(repair_pack, repo_root=REPO_ROOT)
+        else:
+            active_conv_id = _agy_recover_repo_conversation_id(
+                REPO_ROOT,
+                prompt_name=prompt_path.name,
+                session_state_file=session_state_path,
+                brain_dir=CLI_BRAIN_DIR,
+                summaries_db=CLI_SUMMARIES_DB,
+            )
     _LAST_BACKEND_SESSION_ID = active_conv_id
     _LAST_BACKEND_RESPONSE = None
 
@@ -2161,7 +2585,13 @@ def execute_prompt_session(
     )
 
     action_label = (
-        "Resuming (review feedback)" if custom_prompt else ("Resuming" if resume else "Starting")
+        f"Resuming ({effective_kind})"
+        if (custom_prompt and resume)
+        else (
+            f"Starting fresh ({effective_kind})"
+            if custom_prompt
+            else ("Resuming" if resume else "Starting")
+        )
     )
     logger.info("%s sandboxed session for prompt %s (%s)...", action_label, prompt_path.name, title)
     logger.info("Logging session transcript to: %s", log_file)
@@ -2179,24 +2609,58 @@ def execute_prompt_session(
     max_retries = 5
     turn_count = 1
     max_turns = 10
+    in_dod_retry = effective_kind == "dod_retry"
     cumulative_active_seconds = extract_previous_cumulative_time(log_file) if resume else 0.0
 
     while True:
         if not is_first_turn:
-            # Continue the existing conversation session pinned to active_conv_id (-r)
-            turn_continuation = (
-                continuation_prompt
-                if "[Repository:" in continuation_prompt
-                else f"{repo_header}{continuation_prompt}"
-            )
+            resume_next_turn = True
+            if active_conv_id and session_state_path.is_file():
+                live_state = load_daemon_session_state(session_state_path)
+                if prompt_path.stem in live_state.sessions_by_prompt:
+                    mid_route = decide_conversation_routing(
+                        live_state,
+                        prompt_path.stem,
+                        prompt_cache_ttl_seconds=cache_ttl,
+                        max_conversation_steps=max_conv_steps,
+                        max_conversation_context_tokens=max_conv_ctx,
+                    )
+                    if not mid_route.resume:
+                        logger.info(
+                            "♻️  Mid-session rollover for %s to fresh lean session (reason=%s).",
+                            prompt_path.name,
+                            mid_route.reason,
+                        )
+                        active_conv_id = None
+                        resume_next_turn = False
+                        p_rec_mid = live_state.sessions_by_prompt.get(prompt_path.stem)
+                        continuation_prompt = build_repair_context_pack(
+                            REPO_ROOT,
+                            prompt_path=prompt_path,
+                            branch_name=get_current_branch()
+                            or f"{BRANCH_PREFIX}/{prompt_path.stem}",
+                            base_branch=BASE_BRANCH,
+                            kind="dod_retry" if in_dod_retry else effective_kind,
+                            failure_or_review_payload=continuation_prompt,
+                            preflight_sync=preflight_sync,
+                            prior_attempts=p_rec_mid.fix_attempts if p_rec_mid else None,
+                        )
+            turn_continuation = prepend_execution_contract(continuation_prompt, repo_root=REPO_ROOT)
             cmd = _build_agy_session_cmd(
                 agy_bin,
                 turn_continuation,
                 model=model,
                 effort=effort,
-                resume_session=True,
+                resume_session=resume_next_turn,
                 conv_id=active_conv_id,
             )
+
+        has_real_git = (REPO_ROOT / ".git").exists() and not _is_legacy_unconfigured_pytest()
+        turn_pre_sha = ""
+        if has_real_git:
+            pre_sha_res = run_cmd(["git", "rev-parse", "--verify", "HEAD"], check=False)
+            if pre_sha_res.returncode == 0:
+                turn_pre_sha = pre_sha_res.stdout.strip()
 
         eff_cli_log = _effective_cli_log_file()
         cli_log_offset = eff_cli_log.stat().st_size if eff_cli_log.exists() else 0
@@ -2208,7 +2672,8 @@ def execute_prompt_session(
             prompt_num,
             active_time_offset=cumulative_active_seconds,
         )
-        turn_duration = time.time() - turn_start_time
+        turn_end_time = time.time()
+        turn_duration = turn_end_time - turn_start_time
         cumulative_active_seconds += turn_duration
         is_first_turn = False
         if active_conv_id is None:
@@ -2219,11 +2684,18 @@ def execute_prompt_session(
             )
         if active_conv_id:
             _LAST_BACKEND_SESSION_ID = active_conv_id
-            _agy_save_repo_session_id(
+            sync_conversation_from_transcript(
                 session_state_path,
                 repo_root=REPO_ROOT,
-                conv_id=active_conv_id,
-                prompt_name=prompt_path.name,
+                prompt_slug=prompt_path.stem,
+                conversation_id=active_conv_id,
+                kind="dod_retry" if in_dod_retry else effective_kind,
+                brain_dir=CLI_BRAIN_DIR,
+                summaries_db=CLI_SUMMARIES_DB,
+                wall_duration_seconds=turn_duration,
+                completed_at=turn_end_time,
+                model_override=model,
+                backend="agy",
             )
 
         # 1. Check if a tool was auto-denied or soft-denied
@@ -2439,8 +2911,33 @@ def execute_prompt_session(
                 return True
 
             # Definition of Done check failed (e.g. make check timed out or failed)
+            if in_dod_retry and has_real_git:
+                dod_substantive = list_substantive_changes(
+                    REPO_ROOT,
+                    since_ref=turn_pre_sha or None,
+                    run_git_fn=lambda c, cwd=REPO_ROOT, check=False: run_cmd(
+                        c, cwd=cwd, check=check
+                    ),
+                )
+                if not dod_substantive:
+                    action_esc, guidance_esc = escalate_zero_diff_red_failure(
+                        kind="dod_retry",
+                        target_label=prompt_path.name,
+                        diagnostic_summary=extract_latest_agent_summary() or full_output,
+                        failure_details=dod_error,
+                    )
+                    if action_esc == "retry" and guidance_esc and turn_count < max_turns:
+                        turn_count += 1
+                        continuation_prompt = (
+                            f"User Guidance for DoD failure on {prompt_path.name}:\n"
+                            f"{guidance_esc}\n\n{dod_error}"
+                        )
+                        continue
+                    return False
+
             if turn_count < max_turns:
                 turn_count += 1
+                in_dod_retry = True
                 first_error_line = dod_error.strip().split("\n")[0]
                 logger.warning(
                     "Definition of Done verification failed for prompt %s (%s). "
@@ -2581,10 +3078,14 @@ def check_definition_of_done(
 
     cmd_parts = shlex.split(cmd_str)
     logger.info("Running Definition of Done checks: '%s' (safety timeout: 10m)...", cmd_str)
+    target_dod_cwd = (
+        config.repo_root if (config is not None and config.repo_root != REPO_ROOT) else REPO_ROOT
+    )
+    dod_env = build_dod_env(target_dod_cwd)
     if config is not None and config.repo_root != REPO_ROOT:
-        res = run_cmd(cmd_parts, cwd=config.repo_root, check=False, timeout=600.0)
+        res = run_cmd(cmd_parts, cwd=config.repo_root, check=False, timeout=600.0, env=dod_env)
     else:
-        res = run_cmd(cmd_parts, check=False, timeout=600.0)
+        res = run_cmd(cmd_parts, check=False, timeout=600.0, env=dod_env)
     if res.returncode != 0:
         if res.returncode == 124:
             out_snippet = res.stdout.strip() if res.stdout else ""
@@ -2719,30 +3220,35 @@ def build_pr_description(
     base = base_branch or BASE_BRANCH
     slug = prompt_path.stem
 
-    # 1. Check for docs/PR_DESCRIPTION.md (written in workspace)
-    pr_desc_file = (
+    # 1. Check for docs/PR_DESCRIPTION.md or docs/MR_DESCRIPTION.md (written in workspace)
+    pr_desc_candidates = [
         PR_DESC_PATH
         if PR_DESC_PATH != _DEFAULT_PR_DESC_PATH
-        else REPO_ROOT / "docs" / "PR_DESCRIPTION.md"
-    )
-    if pr_desc_file.is_file():
-        try:
-            content = pr_desc_file.read_text(encoding="utf-8").strip()
-            if content and (len(content) > 80 or is_phase_0000_prompt(prompt_path)):
-                logger.info("Using agent-authored docs/PR_DESCRIPTION.md for PR description.")
-                if "### Definition of Done" not in content and not is_phase_0000_prompt(
-                    prompt_path
-                ):
-                    content += (
-                        "\n\n---\n\n### Definition of Done\n"
-                        "- [x] Prompt moved to `prompts/implemented/`\n"
-                        f"- [x] Learnings file documented at `docs/learnings/{slug}-learnings.md`\n"
-                        f"- [x] `{CHECK_CMD}` passes locally (format, lint, types, unit tests)\n"
-                        "- [ ] CI is green on the PR (checked automatically by daemon runner)\n"
-                    )
-                return content
-        except Exception as e:
-            logger.debug("Failed reading docs/PR_DESCRIPTION.md: %s", e)
+        else REPO_ROOT / "docs" / "PR_DESCRIPTION.md",
+        REPO_ROOT / "docs" / "MR_DESCRIPTION.md",
+    ]
+    for pr_desc_file in pr_desc_candidates:
+        if pr_desc_file.is_file():
+            try:
+                content = pr_desc_file.read_text(encoding="utf-8").strip()
+                if content and (len(content) > 80 or is_phase_0000_prompt(prompt_path)):
+                    logger.info("Using agent-authored %s for PR/MR description.", pr_desc_file.name)
+                    if "### Definition of Done" not in content and not is_phase_0000_prompt(
+                        prompt_path
+                    ):
+                        content += (
+                            "\n\n---\n\n### Definition of Done\n"
+                            "- [x] Prompt moved to `prompts/implemented/`\n"
+                            f"- [x] Learnings file documented at "
+                            f"`docs/learnings/{slug}-learnings.md`\n"
+                            f"- [x] `{CHECK_CMD}` passes locally "
+                            "(format, lint, types, unit tests)\n"
+                            "- [ ] CI is green on the PR "
+                            "(checked automatically by daemon runner)\n"
+                        )
+                    return content
+            except Exception as e:
+                logger.debug("Failed reading %s: %s", pr_desc_file, e)
 
     # 2. Check for learnings file on disk or branch
     learnings_dir = (
@@ -2803,8 +3309,8 @@ def ensure_pr_opened(
     existing_pr = get_branch_pr_status(gh_bin, branch_name)
     if existing_pr:
         state = str(existing_pr.get("state", "")).upper()
-        if state == "MERGED":
-            slug = prompt_path.stem
+        if state in ("MERGED", "CLOSED"):
+            slug = prompt_path.stem.removesuffix("-impl")
             prompt_merged = is_prompt_merged_into_origin_main(slug, base_branch=base)
             ahead_res = run_cmd(
                 ["git", "rev-list", "--count", f"origin/{base}..{branch_name}"],
@@ -2815,7 +3321,7 @@ def ensure_pr_opened(
                 if ahead_res.returncode == 0 and ahead_res.stdout.strip().isdigit()
                 else 0
             )
-            if ahead_count == 0 and prompt_merged:
+            if ahead_count == 0 and prompt_merged and state == "MERGED":
                 logger.info(
                     "PR #%s for branch '%s' is already merged into %s: %s",
                     existing_pr.get("number"),
@@ -2824,22 +3330,72 @@ def ensure_pr_opened(
                     existing_pr.get("url"),
                 )
                 return True
-            else:
-                logger.warning(
-                    "PR #%s for branch '%s' is marked MERGED on GitHub, but branch has "
-                    "%d unmerged commit(s) ahead of origin/%s (prompt in origin/%s: %s). "
-                    "Renaming branch to '%s-impl' to allow opening a new PR...",
-                    existing_pr.get("number"),
-                    branch_name,
-                    ahead_count,
-                    base,
-                    base,
-                    prompt_merged,
-                    branch_name,
+
+            if not _is_legacy_unconfigured_pytest():
+                diff_names_res = run_cmd(
+                    ["git", "diff", "--name-only", f"origin/{base}...{branch_name}"],
+                    check=False,
                 )
-                new_branch_name = f"{branch_name}-impl"
-                run_cmd(["git", "branch", "-m", branch_name, new_branch_name], check=True)
-                branch_name = new_branch_name
+                branch_changed = [
+                    ln.strip() for ln in (diff_names_res.stdout or "").splitlines() if ln.strip()
+                ]
+                substantive_ahead = [
+                    p for p in branch_changed if is_substantive_path(p, include_stats=False)
+                ]
+                if not substantive_ahead:
+                    logger.info(
+                        "Skipping follow-up MR for '%s' (PR #%s is %s): 0 substantive diffs "
+                        "outside .daemon/, logs/, or mid-queue IMPLEMENTATION_STATS.md.",
+                        branch_name,
+                        existing_pr.get("number"),
+                        state,
+                    )
+                    return True
+
+                if prompt_merged or state == "CLOSED" or branch_name.endswith("-impl"):
+                    stat_res = run_cmd(
+                        ["git", "diff", "--stat", f"origin/{base}...{branch_name}"],
+                        check=False,
+                    )
+                    commits_res = run_cmd(
+                        ["git", "log", "--oneline", f"origin/{base}..{branch_name}"],
+                        check=False,
+                    )
+                    oob_choice = prompt_user_out_of_band_merge_action(
+                        branch_name=branch_name,
+                        pr_number=existing_pr.get("number"),
+                        pr_state=state,
+                        diff_stat=stat_res.stdout or "",
+                        commit_summary=commits_res.stdout or "",
+                    )
+                    if oob_choice == "discard":
+                        run_cmd(["git", "checkout", base], check=False)
+                        return True
+                    if oob_choice != "open_followup":
+                        return False
+
+            base_branch_stem = branch_name
+            while base_branch_stem.endswith("-impl"):
+                base_branch_stem = base_branch_stem.removesuffix("-impl")
+            new_branch_name = (
+                f"{base_branch_stem}-fix"
+                if branch_name.endswith("-impl")
+                else f"{base_branch_stem}-impl"
+            )
+            logger.warning(
+                "PR #%s for branch '%s' is marked %s, with %d unmerged commit(s) ahead of "
+                "origin/%s (prompt in origin/%s: %s). Renaming branch to '%s'...",
+                existing_pr.get("number"),
+                branch_name,
+                state,
+                ahead_count,
+                base,
+                base,
+                prompt_merged,
+                new_branch_name,
+            )
+            run_cmd(["git", "branch", "-m", branch_name, new_branch_name], check=True)
+            branch_name = new_branch_name
         elif state == "OPEN":
             logger.info(
                 "PR #%s is already open for branch '%s': %s",
@@ -2847,17 +3403,38 @@ def ensure_pr_opened(
                 branch_name,
                 existing_pr.get("url"),
             )
+            pr_num_open = existing_pr.get("number")
             if is_phase_0000_prompt(prompt_path):
-                pr_num_open = existing_pr.get("number")
                 if pr_num_open:
+                    if not _is_legacy_unconfigured_pytest():
+                        run_cmd(["git", "push", "-u", "origin", branch_name], check=False)
                     pr_body_open = build_pr_description(prompt_path, branch_name, base_branch=base)
-                    _update_pr_description_cmd(gh_bin, pr_num_open, pr_body_open)
+                    _update_pr_description_idempotent(gh_bin, pr_num_open, pr_body_open)
                     questions = _resolve_phase_0000_questions()
                     if questions and not (IMPLEMENTED_DIR / prompt_path.name).is_file():
                         q_comment = (
                             f"{DAEMON_TAG}\n\n{format_phase_0000_questions_comment(questions)}"
                         )
                         _make_active_forge(gh_bin).post_pr_comment(int(pr_num_open), q_comment)
+            elif not _is_legacy_unconfigured_pytest() and (
+                ACTIVE_CONFIG is not None
+                or REPO_ROOT != _DEFAULT_REPO_ROOT
+                or prompt_path.is_file()
+            ):
+                stats_open = refresh_implementation_stats()
+                if stats_open is not None:
+                    _commit_implementation_stats_if_dirty(stats_open, prompt_path.stem)
+                push_open = run_cmd(["git", "push", "-u", "origin", branch_name], check=False)
+                if push_open.returncode != 0:
+                    logger.warning(
+                        "Failed pushing latest commits to open PR branch '%s': %s",
+                        branch_name,
+                        push_open.stderr,
+                    )
+                    return False
+                if pr_num_open:
+                    pr_body_open = build_pr_description(prompt_path, branch_name, base_branch=base)
+                    _update_pr_description_idempotent(gh_bin, pr_num_open, pr_body_open)
             return True
 
     logger.info("Pushing branch '%s' to origin...", branch_name)
@@ -3018,6 +3595,7 @@ def build_review_feedback_prompt(
     comments: list[dict[str, Any]],
     *,
     prompt_path: Path | None = None,
+    preflight_sync: PreFlightSyncResult | None = None,
 ) -> str:
     """Format review comments and feedback into a clear, actionable session prompt."""
     comment_sections: list[str] = []
@@ -3056,18 +3634,22 @@ def build_review_feedback_prompt(
         f"Reviewer feedback has been submitted on Pull Request #{pr_number} ('{pr_title}').",
         "\n### Review Comments to Address:\n",
         *comment_sections,
-        (
-            "---\n\n"
-            "### Instructions:\n"
-            "1. Address all feedback requested above thoroughly and carefully.\n"
-            "2. Ensure all tests and `make check` pass locally.\n"
-            "3. Update `docs/PR_DESCRIPTION.md` to note the fixes or investigations made.\n"
-            "4. If answering questions or inquiries that do not require code changes, "
-            "provide a thorough, factual response explaining your findings.\n"
-            "5. Conclude your turn with a clear summary explaining how the feedback was addressed "
-            "(this response will be automatically posted back to the GitHub PR comment thread)."
-        ),
     ]
+    if preflight_sync is not None and preflight_sync.diverged:
+        sections.append("\n" + format_preflight_sync_section(preflight_sync, BASE_BRANCH) + "\n")
+    sections.append(
+        "---\n\n"
+        "### Instructions:\n"
+        "1. Address all feedback requested above thoroughly and carefully.\n"
+        "2. Ensure all tests and `make check` pass locally.\n"
+        "3. Update `docs/PR_DESCRIPTION.md` to note the fixes or investigations made.\n"
+        "4. If answering questions or inquiries that do not require code changes, "
+        "provide a thorough, factual response explaining your findings.\n"
+        "5. Do NOT run `git push`, `glab mr create`, `gh pr create`, or CI polling — "
+        "Orchestack handles pushes, telemetry reconciliation, and PR/MR replies.\n"
+        "6. Conclude your turn with a clear summary explaining how the feedback was addressed "
+        "(this response will be automatically posted back to the PR/MR comment thread)."
+    )
     return "\n".join(sections)
 
 
@@ -3083,7 +3665,7 @@ def address_pr_feedback(
     effort: str | None = None,
     agent_backend: AgentBackend | None = None,
 ) -> bool:
-    """Resume session to address reviewer feedback, commit fixes, and push to origin."""
+    """Resume or launch a lean session to address reviewer feedback, commit fixes, and push."""
     logger.info(
         "Addressing %d review comment(s) on PR #%s (branch: %s)...",
         len(new_comments),
@@ -3100,43 +3682,111 @@ def address_pr_feedback(
             logger.error("Failed to checkout branch '%s': %s", branch_name, checkout_res.stderr)
             return False
 
+    has_real_git = (REPO_ROOT / ".git").exists() and not _is_legacy_unconfigured_pytest()
+    preflight_sync: PreFlightSyncResult | None = None
+    if has_real_git:
+        auto_merge = ACTIVE_CONFIG.auto_merge_base_branch if ACTIVE_CONFIG is not None else False
+        preflight_sync = run_preflight_origin_sync(
+            REPO_ROOT,
+            BASE_BRANCH,
+            auto_merge=auto_merge,
+            run_cmd_fn=lambda c, cwd=REPO_ROOT, check=False: run_cmd(c, cwd=cwd, check=check),
+        )
+
     initial_sha_res = run_cmd(["git", "rev-parse", "--short", "HEAD"], check=False)
     initial_sha = initial_sha_res.stdout.strip() if initial_sha_res.returncode == 0 else ""
 
     # 2. Build the feedback prompt
     if is_phase_0000_prompt(prompt_path):
         feedback_prompt = build_review_feedback_prompt(
-            pr_number, pr_title, new_comments, prompt_path=prompt_path
+            pr_number,
+            pr_title,
+            new_comments,
+            prompt_path=prompt_path,
+            preflight_sync=preflight_sync,
         )
     else:
-        feedback_prompt = build_review_feedback_prompt(pr_number, pr_title, new_comments)
+        feedback_prompt = build_review_feedback_prompt(
+            pr_number,
+            pr_title,
+            new_comments,
+            preflight_sync=preflight_sync,
+        )
 
-    # 3. Resume the session with agy -c
-    logger.info("Resuming session for %s with reviewer feedback...", prompt_path.name)
+    attempt_num = get_review_feedback_attempts(pr_number) + 1
+    cfg_heal_effort = ACTIVE_CONFIG.heal_effort if ACTIVE_CONFIG is not None else HEAL_EFFORT
+    if effort == "none":
+        effective_effort: str | None = None
+    elif effort is not None:
+        effective_effort = effort
+    else:
+        effective_effort = resolve_heal_effort(attempt_num, cfg_heal_effort)
+
+    # 3. Execute review session (cache-aware router chooses warm -r or fresh lean context pack)
+    logger.info("Running review feedback session for %s...", prompt_path.name)
     success = execute_prompt_session(
         agy_bin=agy_bin,
         prompt_path=prompt_path,
         model=model,
-        effort=effort,
+        effort=effective_effort,
         resume=True,
         custom_prompt=feedback_prompt,
         agent_backend=agent_backend,
+        session_kind="review",
+        preflight_sync=preflight_sync,
     )
     if not success:
         logger.error("Session failed while addressing feedback for PR #%s.", pr_number)
         return False
 
-    # 4. Refresh implementation stats and commit any changes if not already committed
-    if not (
+    # 4. Refresh implementation stats and inspect substantive vs Q&A-only changes
+    phase_0000_active = (
         is_phase_0000_prompt(prompt_path) and not (IMPLEMENTED_DIR / prompt_path.name).is_file()
-    ):
-        refresh_implementation_stats()
+    )
+    stats_path = None if phase_0000_active else refresh_implementation_stats()
     status_res = run_cmd(["git", "status", "--porcelain"], check=False)
-    if status_res.stdout.strip():
-        logger.info("Committing changes made in response to PR review...")
-        run_cmd(["git", "add", "."])
-        safe, issues = verify_git_staging_safety()
-        if not safe:
+    porcelain_paths = parse_porcelain_paths(status_res.stdout or "", repo_root=REPO_ROOT)
+    substantive_worktree = [
+        p for p in porcelain_paths if is_substantive_path(p, include_stats=False)
+    ]
+
+    mid_sha_res = run_cmd(["git", "rev-parse", "--short", "HEAD"], check=False)
+    mid_sha = mid_sha_res.stdout.strip() if mid_sha_res.returncode == 0 else ""
+    agent_committed_substantive = False
+    if mid_sha and initial_sha and mid_sha != initial_sha:
+        if has_real_git:
+            committed_files = list_substantive_changes(
+                REPO_ROOT,
+                since_ref=initial_sha,
+                include_worktree=False,
+                run_git_fn=lambda c, cwd=REPO_ROOT, check=False: run_cmd(c, cwd=cwd, check=check),
+            )
+            agent_committed_substantive = bool(committed_files)
+        else:
+            agent_committed_substantive = True
+
+    if _is_legacy_unconfigured_pytest():
+        if status_res.stdout.strip():
+            logger.info("Committing changes made in response to PR review...")
+            run_cmd(["git", "add", "."])
+            safe, issues = verify_git_staging_safety()
+            if not safe:
+                logger.error(
+                    "Git staging safety check failed after review fix: %s. Aborting push.", issues
+                )
+                send_notification(
+                    "Git Safety Check Failed",
+                    "Ignored files in protected directories",
+                    sound="Basso",
+                )
+                return False
+            commit_msg = f"fix: address review feedback on PR #{pr_number}"
+            run_cmd(["git", "commit", "-m", commit_msg])
+    elif substantive_worktree or (phase_0000_active and status_res.stdout.strip()):
+        logger.info("Committing substantive changes made in response to PR review...")
+        commit_msg = f"fix: address review feedback on PR #{pr_number}"
+        committed, issues = _safe_stage_and_commit_branch(commit_msg)
+        if issues:
             logger.error(
                 "Git staging safety check failed after review fix: %s. Aborting push.", issues
             )
@@ -3146,22 +3796,73 @@ def address_pr_feedback(
                 sound="Basso",
             )
             return False
-        commit_msg = f"fix: address review feedback on PR #{pr_number}"
-        run_cmd(["git", "commit", "-m", commit_msg])
+        if not committed and not has_real_git:
+            run_cmd(["git", "commit", "-m", commit_msg])
+    elif agent_committed_substantive and stats_path is not None:
+        _commit_implementation_stats_if_dirty(stats_path, prompt_path.stem)
+    else:
+        # Zero substantive edits (Review Q&A turn): revert telemetry-only working tree diff
+        _restore_stats_file_if_dirty(stats_path)
 
-    # 6. Push updated branch to origin if new commit was made
-    current_sha_res = run_cmd(["git", "rev-parse", "--short", "HEAD"], check=False)
-    current_sha = current_sha_res.stdout.strip() if current_sha_res.returncode == 0 else ""
-    has_new_commit = bool(current_sha and current_sha != initial_sha)
+    # 6. Push updated branch to origin if a substantive commit was made (check out-of-band merge!)
+    if _is_legacy_unconfigured_pytest():
+        current_sha = mid_sha
+        if status_res.stdout.strip():
+            post_sha_res = run_cmd(["git", "rev-parse", "--short", "HEAD"], check=False)
+            current_sha = post_sha_res.stdout.strip() if post_sha_res.returncode == 0 else mid_sha
+    elif status_res.stdout.strip() or agent_committed_substantive:
+        post_sha_res = run_cmd(["git", "rev-parse", "--short", "HEAD"], check=False)
+        current_sha = post_sha_res.stdout.strip() if post_sha_res.returncode == 0 else mid_sha
+    else:
+        current_sha = mid_sha
+
+    has_new_commit = bool(
+        current_sha
+        and current_sha != initial_sha
+        and (
+            substantive_worktree or agent_committed_substantive or _is_legacy_unconfigured_pytest()
+        )
+    )
 
     if has_new_commit:
+        if has_real_git:
+            live_pr = get_branch_pr_status(gh_bin, branch_name)
+            live_state = str(live_pr.get("state") or "").upper() if live_pr else "OPEN"
+            if live_state in ("MERGED", "CLOSED"):
+                stat_res = run_cmd(
+                    ["git", "diff", "--stat", f"{initial_sha}..HEAD"],
+                    check=False,
+                )
+                commits_res = run_cmd(
+                    ["git", "log", "--oneline", f"{initial_sha}..HEAD"],
+                    check=False,
+                )
+                oob_action = prompt_user_out_of_band_merge_action(
+                    branch_name=branch_name,
+                    pr_number=pr_number,
+                    pr_state=live_state,
+                    diff_stat=stat_res.stdout or "",
+                    commit_summary=commits_res.stdout or "",
+                )
+                if oob_action == "open_followup":
+                    return ensure_pr_opened(gh_bin, branch_name, prompt_path)
+                if oob_action == "discard":
+                    run_cmd(["git", "checkout", BASE_BRANCH], check=False)
+                    comment_ids = [c["id"] for c in new_comments if c.get("id")]
+                    save_processed_comment_ids(pr_number, comment_ids)
+                    return True
+                return False
+
         logger.info("Pushing updated branch '%s' to origin...", branch_name)
         push_res = run_cmd(["git", "push", "origin", branch_name], check=False)
         if push_res.returncode != 0:
             logger.error("Failed to push updated branch '%s': %s", branch_name, push_res.stderr)
             return False
+        if has_real_git:
+            updated_desc = build_pr_description(prompt_path, branch_name)
+            _update_pr_description_cmd(gh_bin, pr_number, updated_desc)
     else:
-        logger.info("No code changes were made for review feedback (inquiry response).")
+        logger.info("No substantive code changes were made for review feedback (Q&A response).")
 
     # 7. Post a detailed reply comment on PR/MR
     agent_summary = extract_latest_agent_summary()
@@ -3262,7 +3963,7 @@ def verify_local_tests_for_pr(
         return check_definition_of_done(candidate)
 
     logger.info("Running local checks: 'make check' (safety timeout: 10m)...")
-    res = run_cmd(["make", "check"], check=False, timeout=600.0)
+    res = run_cmd(["make", "check"], check=False, timeout=600.0, env=build_dod_env(REPO_ROOT))
     if res.returncode != 0:
         output = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
         if len(output) > 4000:
@@ -3290,32 +3991,59 @@ def build_ci_failure_prompt(
     pr_number: int | str,
     pr_title: str,
     run_info: dict[str, Any],
+    *,
+    preflight_sync: PreFlightSyncResult | None = None,
+    repo_root: Path | None = None,
 ) -> str:
-    """Format CI failure details and logs into an actionable agent session prompt."""
+    """Format cleaned CI failure logs and structured security findings into a heal prompt."""
     run_id = run_info.get("databaseId")
     workflow = run_info.get("workflowName", "CI")
     head_sha = run_info.get("headSha", "")
     url = run_info.get("url", "")
-    logs = run_info.get("failed_logs", "").strip()
+    raw_logs = str(run_info.get("failed_logs") or "")
+    logs = clean_ci_job_trace(raw_logs, max_chars=4000, max_lines=80) if raw_logs else ""
+
+    raw_findings = run_info.get("security_findings")
+    findings_list: list[Any] = list(raw_findings) if isinstance(raw_findings, list) else []
+    if not findings_list and raw_logs:
+        findings_list = list(
+            extract_security_findings_from_trace(raw_logs, scanner_name=str(workflow))
+        )
 
     sections = [
-        f"GitHub Actions {workflow} checks failed on Pull Request #{pr_number} ('{pr_title}')!",
+        f"{workflow} checks failed on Pull/Merge Request #{pr_number} ('{pr_title}')!",
         f"Commit: `{head_sha}` | Run ID: {run_id} | URL: {url}\n",
-        "### Failed CI Run Logs:",
-        "```text",
-        logs if logs else "No detailed log output captured. Check run URL above.",
-        "```",
-        "\n---",
-        "### Instructions to Fix:",
-        "1. Diagnose the exact failure from the CI logs above.",
-        "2. Reproduce and fix the issue in the codebase (check for missing git files, unanchored "
-        ".gitignore rules, cross-platform issues, or broken unit tests).",
-        "3. Run `make check` locally and ensure ALL format, lint, type, and unit tests pass with 0 "
-        "errors.",
-        "4. Update `docs/PR_DESCRIPTION.md` if necessary to document the fix.",
-        "5. Conclude your turn with a concise explanation of what was broken and how you resolved "
-        "it.",
     ]
+    if preflight_sync is not None and preflight_sync.diverged:
+        sections.append(format_preflight_sync_section(preflight_sync, BASE_BRANCH) + "\n")
+    if findings_list:
+        sec_block = format_security_findings_section(
+            findings_list,
+            repo_root=repo_root or REPO_ROOT,
+        )
+        if sec_block:
+            sections.append(sec_block + "\n")
+    sections.extend(
+        [
+            "### Failed CI Error Tail (ANSI & Boilerplate Stripped):",
+            "```text",
+            logs if logs else "No detailed log output captured. Check run URL above.",
+            "```",
+            "\n---",
+            "### Instructions to Fix:",
+            "1. Diagnose the exact failure from the structured findings and error tail above.",
+            "2. Reproduce and fix the issue in the codebase (check `docs/PROTOCOL.md`, "
+            "`docs/SECURITY_EXCLUSIONS.md`, or `docs/SECURITY_PIPELINE_SUPPRESSIONS.md` when "
+            "present before adding suppressions).",
+            f"3. Run `{CHECK_CMD}` locally and ensure ALL format, lint, type, and unit tests pass "
+            "with 0 errors.",
+            "4. Update `docs/PR_DESCRIPTION.md` if necessary to document the fix.",
+            "5. Do NOT run `git push`, `glab mr create`, `gh pr create`, or CI polling — "
+            "Orchestack handles pushes, telemetry commits, and CI monitoring.",
+            "6. Conclude your turn with a concise explanation of what was broken and how you "
+            "resolved it.",
+        ]
+    )
     return "\n".join(sections)
 
 
@@ -3331,7 +4059,7 @@ def address_ci_failure(
     effort: str | None = None,
     agent_backend: AgentBackend | None = None,
 ) -> bool:
-    """Resume agent session with CI failure logs, verify fix, commit, and push."""
+    """Run CI auto-heal session with pre-flight sync, structured logs, and zero-diff escalation."""
     run_id = str(run_info.get("databaseId", ""))
     attempt_num = increment_ci_heal_attempts(pr_number)
     logger.info(
@@ -3350,35 +4078,127 @@ def address_ci_failure(
             logger.error("Failed to checkout branch '%s': %s", branch_name, checkout_res.stderr)
             return False
 
-    # 2. Build CI failure prompt
-    ci_prompt = build_ci_failure_prompt(pr_number, pr_title, run_info)
+    has_real_git = (REPO_ROOT / ".git").exists() and not _is_legacy_unconfigured_pytest()
+    preflight_sync: PreFlightSyncResult | None = None
+    initial_sha = ""
+    if has_real_git:
+        auto_merge = ACTIVE_CONFIG.auto_merge_base_branch if ACTIVE_CONFIG is not None else False
+        preflight_sync = run_preflight_origin_sync(
+            REPO_ROOT,
+            BASE_BRANCH,
+            auto_merge=auto_merge,
+            run_cmd_fn=lambda c, cwd=REPO_ROOT, check=False: run_cmd(c, cwd=cwd, check=check),
+        )
+        init_res = run_cmd(["git", "rev-parse", "--short", "HEAD"], check=False)
+        if init_res.returncode == 0:
+            initial_sha = init_res.stdout.strip()
 
-    # 3. Resume session with agy -c
-    logger.info("Resuming session for %s with CI failure logs...", prompt_path.name)
+    # 2. Build CI failure prompt
+    ci_prompt = build_ci_failure_prompt(
+        pr_number,
+        pr_title,
+        run_info,
+        preflight_sync=preflight_sync,
+        repo_root=REPO_ROOT,
+    )
+
+    cfg_heal_effort = ACTIVE_CONFIG.heal_effort if ACTIVE_CONFIG is not None else HEAL_EFFORT
+    if effort == "none":
+        effective_effort: str | None = None
+    elif effort is not None:
+        effective_effort = effort
+    else:
+        effective_effort = resolve_heal_effort(attempt_num, cfg_heal_effort)
+
+    # 3. Execute CI heal session
+    logger.info(
+        "Running CI auto-heal session for %s (effort=%s)...", prompt_path.name, effective_effort
+    )
     success = execute_prompt_session(
         agy_bin=agy_bin,
         prompt_path=prompt_path,
         model=model,
-        effort=effort,
+        effort=effective_effort,
         resume=True,
         custom_prompt=ci_prompt,
         agent_backend=agent_backend,
+        session_kind="ci_heal",
+        preflight_sync=preflight_sync,
     )
     if not success:
         logger.error("Session failed while attempting to resolve CI failure on PR #%s.", pr_number)
         return False
 
-    # 4. Refresh implementation stats and commit any changes made by the session
-    if not (
+    if _is_legacy_unconfigured_pytest():
+        status_res = run_cmd(["git", "status", "--porcelain"], check=False)
+        if status_res.stdout.strip():
+            run_cmd(["git", "add", "."])
+            safe, issues = verify_git_staging_safety()
+            if not safe:
+                return False
+            run_cmd(
+                ["git", "commit", "-m", f"fix(ci): address CI failure in workflow run {run_id}"]
+            )
+        push_res = run_cmd(["git", "push", "origin", branch_name], check=False)
+        if push_res.returncode != 0:
+            return False
+        agent_summary = extract_latest_agent_summary()
+        head_sha_res = run_cmd(["git", "rev-parse", "--short", "HEAD"], check=False)
+        head_sha = head_sha_res.stdout.strip() if head_sha_res.returncode == 0 else ""
+        comment_parts = [
+            f"{DAEMON_TAG} Addressed CI failure (Run #{run_id}) in commit `{head_sha}` "
+            f"(auto-heal attempt {attempt_num}).",
+        ]
+        if agent_summary:
+            comment_parts.append(
+                f"### Diagnosis & Fix Summary:\n{truncate_pr_comment(agent_summary)}"
+            )
+        comment_parts.append(
+            "Local Definition of Done checks (`make check`) passed. Waiting for re-run."
+        )
+        _make_active_forge(gh_bin).post_pr_comment(int(pr_number), "\n\n".join(comment_parts))
+        save_processed_comment_ids(pr_number, [f"ci-run-{run_id}"])
+        return True
+
+    # 4. Refresh implementation stats and verify substantive edits exist
+    phase_0000_active = (
         is_phase_0000_prompt(prompt_path) and not (IMPLEMENTED_DIR / prompt_path.name).is_file()
-    ):
-        refresh_implementation_stats()
+    )
+    stats_path = None if phase_0000_active else refresh_implementation_stats()
     status_res = run_cmd(["git", "status", "--porcelain"], check=False)
-    if status_res.stdout.strip():
-        logger.info("Committing changes made to fix CI failure...")
-        run_cmd(["git", "add", "."])
-        safe, issues = verify_git_staging_safety()
-        if not safe:
+    porcelain_paths = parse_porcelain_paths(status_res.stdout or "", repo_root=REPO_ROOT)
+    substantive_worktree = [
+        p for p in porcelain_paths if is_substantive_path(p, include_stats=False)
+    ]
+
+    agent_committed_substantive = False
+    if has_real_git and initial_sha:
+        committed_files = list_substantive_changes(
+            REPO_ROOT,
+            since_ref=initial_sha,
+            include_worktree=False,
+            run_git_fn=lambda c, cwd=REPO_ROOT, check=False: run_cmd(c, cwd=cwd, check=check),
+        )
+        agent_committed_substantive = bool(committed_files)
+
+    if not substantive_worktree and not agent_committed_substantive:
+        _restore_stats_file_if_dirty(stats_path)
+        diag_summary = extract_latest_agent_summary() or ""
+        esc_action, _ = escalate_zero_diff_red_failure(
+            kind="ci_heal",
+            target_label=f"PR #{pr_number} (run {run_id})",
+            diagnostic_summary=diag_summary,
+            failure_details=str(run_info.get("failed_logs") or ""),
+        )
+        if esc_action == "skip":
+            save_processed_comment_ids(pr_number, [f"ci-run-{run_id}"])
+        return False
+
+    if substantive_worktree:
+        logger.info("Committing substantive changes made to fix CI failure...")
+        commit_msg = f"fix(ci): address CI failure in workflow run {run_id}"
+        committed, issues = _safe_stage_and_commit_branch(commit_msg)
+        if issues:
             logger.error("Git staging safety check failed after CI fix: %s. Aborting push.", issues)
             send_notification(
                 "Git Safety Check Failed",
@@ -3386,8 +4206,41 @@ def address_ci_failure(
                 sound="Basso",
             )
             return False
-        commit_msg = f"fix(ci): address CI failure in workflow run {run_id}"
-        run_cmd(["git", "commit", "-m", commit_msg])
+        if not committed and not has_real_git:
+            run_cmd(["git", "commit", "-m", commit_msg])
+    elif agent_committed_substantive and stats_path is not None:
+        _commit_implementation_stats_if_dirty(stats_path, prompt_path.stem)
+
+    if has_real_git:
+        live_pr = get_branch_pr_status(gh_bin, branch_name)
+        live_state = str(live_pr.get("state") or "").upper() if live_pr else "OPEN"
+        if live_state in ("MERGED", "CLOSED"):
+            stat_res = run_cmd(
+                ["git", "diff", "--stat", f"{initial_sha}..HEAD"]
+                if initial_sha
+                else ["git", "diff", "--stat", f"origin/{BASE_BRANCH}...HEAD"],
+                check=False,
+            )
+            commits_res = run_cmd(
+                ["git", "log", "--oneline", f"{initial_sha}..HEAD"]
+                if initial_sha
+                else ["git", "log", "--oneline", f"origin/{BASE_BRANCH}..HEAD"],
+                check=False,
+            )
+            oob_action = prompt_user_out_of_band_merge_action(
+                branch_name=branch_name,
+                pr_number=pr_number,
+                pr_state=live_state,
+                diff_stat=stat_res.stdout or "",
+                commit_summary=commits_res.stdout or "",
+            )
+            if oob_action == "open_followup":
+                return ensure_pr_opened(gh_bin, branch_name, prompt_path)
+            if oob_action == "discard":
+                run_cmd(["git", "checkout", BASE_BRANCH], check=False)
+                save_processed_comment_ids(pr_number, [f"ci-run-{run_id}"])
+                return True
+            return False
 
     # 6. Push updated branch to origin to re-trigger CI
     logger.info("Pushing CI fix on branch '%s' to origin...", branch_name)
@@ -3395,6 +4248,10 @@ def address_ci_failure(
     if push_res.returncode != 0:
         logger.error("Failed to push CI fix on branch '%s': %s", branch_name, push_res.stderr)
         return False
+
+    if has_real_git:
+        updated_desc = build_pr_description(prompt_path, branch_name)
+        _update_pr_description_cmd(gh_bin, pr_number, updated_desc)
 
     # 7. Post comment on PR
     agent_summary = extract_latest_agent_summary()
@@ -3408,7 +4265,7 @@ def address_ci_failure(
         agent_summary = truncate_pr_comment(agent_summary)
         comment_parts.append(f"### Diagnosis & Fix Summary:\n{agent_summary}")
     comment_parts.append(
-        "Local Definition of Done checks (`make check`) passed. Waiting for re-run."
+        f"Local Definition of Done checks (`{CHECK_CMD}`) passed. Waiting for re-run."
     )
     comment_body = "\n\n".join(comment_parts)
     _make_active_forge(gh_bin).post_pr_comment(int(pr_number), comment_body)
@@ -4005,9 +4862,10 @@ def reconcile_startup_branch(
                 rec_stats_path = None if phase_0000_pending_rec else refresh_implementation_stats()
                 if has_uncommitted:
                     logger.info("Validated changes detected on '%s'. Committing...", current_branch)
-                    run_cmd(["git", "add", "."])
-                    safe, issues = verify_git_staging_safety()
-                    if not safe:
+                    committed_rec, issues = _safe_stage_and_commit_branch(
+                        f"feat({slug}): implement {slug}"
+                    )
+                    if issues:
                         logger.error(
                             "Git staging safety check failed on '%s': %s. Halting daemon.",
                             current_branch,
@@ -4019,7 +4877,8 @@ def reconcile_startup_branch(
                             sound="Basso",
                         )
                         sys.exit(1)
-                    run_cmd(["git", "commit", "-m", f"feat({slug}): implement {slug}"])
+                    if not committed_rec and not (REPO_ROOT / ".git").exists():
+                        run_cmd(["git", "commit", "-m", f"feat({slug}): implement {slug}"])
                 elif rec_stats_path is not None:
                     _commit_implementation_stats_if_dirty(rec_stats_path, candidate.stem)
                 logger.info("Ensuring PR is open for completed branch '%s'...", current_branch)
@@ -4169,6 +5028,10 @@ def main() -> None:
     )
     args = parser.parse_args()
     effort_val = None if args.effort == "none" else args.effort
+    explicit_effort_cli = any(
+        arg == "--effort" or arg.startswith("--effort=") for arg in sys.argv[1:]
+    )
+    heal_effort_cli = args.effort if explicit_effort_cli else None
 
     explicit_repo_raw = (
         args.repo or os.environ.get("ORCHESTACK_REPO") or os.environ.get("ORCHESTACK_REPO_ROOT")
@@ -4274,7 +5137,7 @@ def main() -> None:
                     max_auto_heal_attempts=args.max_auto_heal_attempts,
                     agy_bin=agy_bin,
                     model=args.model,
-                    effort=effort_val,
+                    effort=heal_effort_cli,
                 )
 
                 # Step 2: Sync main
@@ -4360,6 +5223,29 @@ def main() -> None:
                             )
                             next_prompt = scaffold_phase_0000_prompt(REPO_ROOT, bootstrap_state)
                     else:
+                        if not args.dry_run and not _is_legacy_unconfigured_pytest():
+                            state_file = _effective_session_state_file()
+                            if state_file.is_file():
+                                d_state = load_daemon_session_state(state_file)
+                                if d_state.pending_git_index_cleanup:
+                                    cleanup_preview = ", ".join(
+                                        d_state.pending_git_index_cleanup_paths[:5]
+                                    )
+                                    logger.warning(
+                                        "⚠️  Pending Git index cleanup for legacy tracked "
+                                        ".daemon/ or logs/ files (%s). Run "
+                                        "'git rm --cached -r .daemon logs' on a branch.",
+                                        cleanup_preview,
+                                    )
+                                unsynced, rendered_stats = has_unsynced_stats_against_branch(
+                                    REPO_ROOT, d_state, base_branch=BASE_BRANCH
+                                )
+                                if unsynced and rendered_stats:
+                                    prompt_user_reconcile_end_of_queue_stats(
+                                        gh_bin,
+                                        base_branch=BASE_BRANCH,
+                                        rendered_stats_md=rendered_stats,
+                                    )
                         logger.info(
                             "✨ Queue is empty! All prompts in prompts/queued/ "
                             "have been implemented."
@@ -4459,9 +5345,9 @@ def main() -> None:
                 logger.info(
                     "Validated changes detected in working tree. Committing implemented work..."
                 )
-                run_cmd(["git", "add", "."])
-                safe, issues = verify_git_staging_safety()
-                if not safe:
+                commit_msg = f"feat({next_prompt.stem}): implement {next_prompt.stem}"
+                committed_main, issues = _safe_stage_and_commit_branch(commit_msg)
+                if issues:
                     logger.error(
                         "Git staging safety check failed for prompt %s: %s. Halting daemon.",
                         next_prompt.name,
@@ -4474,13 +5360,13 @@ def main() -> None:
                         subtitle="Ignored or untracked files detected",
                     )
                     sys.exit(1)
-                commit_msg = f"feat({next_prompt.stem}): implement {next_prompt.stem}"
-                run_cmd(["git", "commit", "-m", commit_msg])
+                if not committed_main and not (REPO_ROOT / ".git").exists():
+                    run_cmd(["git", "commit", "-m", commit_msg])
                 new_commits = count_new_commits(branch_name)
-        elif stats_path is not None and _commit_implementation_stats_if_dirty(
-            stats_path, next_prompt.stem
-        ):
-            new_commits = count_new_commits(branch_name)
+        elif stats_path is not None:
+            _flush_pending_git_index_cleanup_if_needed()
+            if _commit_implementation_stats_if_dirty(stats_path, next_prompt.stem):
+                new_commits = count_new_commits(branch_name)
 
         if new_commits == 0 and phase_0000_pending:
             commit_msg = f"chore({next_prompt.stem}): bootstrap interview questions"

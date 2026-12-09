@@ -5,5 +5,14 @@
 
 from orchestack.config import RepoConfig, configure_runtime, load_repo_config
 
-__all__ = ["RepoConfig", "__version__", "configure_runtime", "load_repo_config"]
+__all__ = [
+    "DAEMON_STATE_SCHEMA_VERSION",
+    "ORCHESTACK_VERSION",
+    "RepoConfig",
+    "__version__",
+    "configure_runtime",
+    "load_repo_config",
+]
 __version__ = "0.1.0"
+ORCHESTACK_VERSION = __version__
+DAEMON_STATE_SCHEMA_VERSION = 2

@@ -17,7 +17,7 @@ from typing import Annotated, Any, NoReturn
 
 import typer
 
-from orchestack import __version__
+from orchestack import DAEMON_STATE_SCHEMA_VERSION, ORCHESTACK_VERSION, __version__
 from orchestack.agents.factory import create_agent_backend, normalize_agent_backend_name
 from orchestack.bootstrap import detect_repo_bootstrap_state
 from orchestack.config import (
@@ -27,12 +27,14 @@ from orchestack.config import (
     detect_check_cmd,
     load_repo_config,
 )
+from orchestack.daemon_state import ensure_repo_migrated, load_daemon_session_state
 from orchestack.forge.detect import (
     create_forge_provider,
     detect_forge_type,
     get_git_remote_url,
     parse_git_remote,
 )
+from orchestack.git_hygiene import ensure_git_info_exclude
 from orchestack.telemetry.reporter import (
     TelemetryReport,
     build_canonical_slug_map,
@@ -289,6 +291,8 @@ def init_repository(
                 prefix + "\n".join(additions) + "\n",
                 encoding="utf-8",
             )
+
+        ensure_git_info_exclude(target_root)
     except OSError as exc:
         detail = exc.strerror or str(exc)
         failed_target = exc.filename or str(target_root)
@@ -388,9 +392,25 @@ def collect_repo_status(repo_root: Path | None = None) -> dict[str, Any]:
             pass
 
     bootstrap_state = detect_repo_bootstrap_state(config.repo_root).value
+    ensure_git_info_exclude(config.repo_root)
+    if config.daemon_dir.is_dir():
+        ensure_repo_migrated(
+            config.repo_root,
+            session_state_file=config.session_state_file,
+            agy_settings_file=config.agy_settings_file,
+            stats_file=config.implementation_stats_path,
+            metrics_file=config.daemon_metrics_file,
+        )
+    daemon_state = load_daemon_session_state(config.session_state_file)
 
     return {
         "repo_root": str(config.repo_root),
+        "orchestack_version": ORCHESTACK_VERSION,
+        "state_schema_version": (
+            daemon_state.schema_version
+            if config.session_state_file.is_file()
+            else DAEMON_STATE_SCHEMA_VERSION
+        ),
         "bootstrap_state": bootstrap_state,
         "base_branch": config.base_branch,
         "branch_prefix": config.branch_prefix,

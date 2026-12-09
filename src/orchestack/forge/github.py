@@ -14,6 +14,10 @@ from pathlib import Path
 from typing import Any
 
 from orchestack.forge.base import CICheckResult, PullRequestInfo, ReviewItem
+from orchestack.recovery import (
+    clean_ci_job_trace,
+    extract_security_findings_from_trace,
+)
 
 logger = logging.getLogger("orchestack.forge.github")
 
@@ -458,8 +462,25 @@ class GitHubForge:
             ):
                 run_id = run.get("databaseId")
                 failed_logs = self._fetch_run_logs_with_fallback(str(run_id))
-                run["failed_logs"] = failed_logs
-                run["billing_or_quota_failure"] = is_ci_billing_or_quota_failure(failed_logs)
+                quota_fail = is_ci_billing_or_quota_failure(failed_logs)
+                cleaned_logs = (
+                    failed_logs
+                    if quota_fail
+                    else clean_ci_job_trace(
+                        failed_logs,
+                        max_chars=MAX_FAILED_LOG_CHARS,
+                        max_lines=120,
+                    )
+                )
+                wf_name = str(run.get("workflowName") or "GitHub Actions")
+                sec_findings = extract_security_findings_from_trace(
+                    failed_logs,
+                    scanner_name=wf_name,
+                )
+                run["failed_logs"] = cleaned_logs or failed_logs
+                run["billing_or_quota_failure"] = quota_fail
+                if sec_findings:
+                    run["security_findings"] = [f.to_dict() for f in sec_findings]
                 return run
         except Exception as e:
             logger.warning("Error fetching CI run details for branch '%s': %s", branch_name, e)
@@ -619,6 +640,35 @@ class GitHubForge:
         """Return `(status, details)` for CI checks on `pr_number`."""
         result = self.get_ci_check_result(pr_number)
         return (result.status, result.details)
+
+    def get_pr_body(self, pr_number: int | str) -> str | None:
+        """Fetch current PR description body via `gh pr view`."""
+        res = self._run_cmd(
+            [self.gh_bin, "pr", "view", str(pr_number), "--json", "body"],
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout:
+            return None
+        try:
+            data = json.loads(res.stdout)
+            if isinstance(data, dict):
+                body_val = data.get("body")
+                if isinstance(body_val, str):
+                    return body_val
+        except Exception:
+            pass
+        return None
+
+    def update_pr_description(self, pr_number: int | str, body: str) -> bool:
+        """Update PR `pr_number` description idempotently via `gh pr edit`."""
+        existing = self.get_pr_body(pr_number)
+        if existing is not None and existing.strip() == body.strip():
+            return True
+        res = self._run_cmd(
+            [self.gh_bin, "pr", "edit", str(pr_number), "--body", body],
+            check=False,
+        )
+        return res.returncode == 0
 
     def mark_pr_ci_green(self, pr_number: int) -> bool:
         """Inspect PR description and ensure CI checkbox in Definition of Done is marked `[x]`."""
