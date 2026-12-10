@@ -412,7 +412,7 @@ def test_per_conversation_routing_transitions_and_exact_multi_session_summation(
 
     t0 = datetime.datetime(2026, 12, 9, 12, 0, 0, tzinfo=datetime.UTC)
 
-    # 1. Conversation A: initial implementation turn finishes bloated (175 steps, 122k window)
+    # 1. Conversation A: initial implementation turn finishes (175 steps, 122k window)
     record_conversation_turn(
         state,
         prompt_slug="0003-security-gates",
@@ -434,18 +434,28 @@ def test_per_conversation_routing_transitions_and_exact_multi_session_summation(
         model="gemini-3.1-pro",
     )
 
-    # Even 60s later (warm cache), A is bloated (steps >= 160 and ctx >= 100k) -> start fresh B!
-    r1 = decide_conversation_routing(
+    # At t + 60s (warm KV cache < 300s, 122k < 350k), A stays warm-resumable (never discarded!)
+    r_warm_a = decide_conversation_routing(
         state,
         "0003-security-gates",
         now=t0 + datetime.timedelta(seconds=60),
     )
+    assert r_warm_a.resume is True
+    assert r_warm_a.conversation_id == "conv-A"
+    assert r_warm_a.reason == "warm_lean"
+
+    # Once KV cache cools (>= 300s) and ctx >= 120k (122k) -> start fresh B with Repair Pack!
+    r1 = decide_conversation_routing(
+        state,
+        "0003-security-gates",
+        now=t0 + datetime.timedelta(seconds=310),
+    )
     assert r1.resume is False
     assert r1.conversation_id is None
-    assert r1.reason == "max_steps"
+    assert r1.reason == "cold_cache"
 
-    # 2. Fresh Fix Session B (`ci_heal`, 18 steps, 41k context window) finishes at t0 + 95s
-    t_b1 = t0 + datetime.timedelta(seconds=95)
+    # 2. Fresh Fix Session B (`ci_heal`, 18 steps, 41k context window) finishes at t0 + 345s
+    t_b1 = t0 + datetime.timedelta(seconds=345)
     record_conversation_turn(
         state,
         prompt_slug="0003-security-gates",
@@ -462,14 +472,14 @@ def test_per_conversation_routing_transitions_and_exact_multi_session_summation(
             cost_usd=0.14,
         ),
         repo_root=repo,
-        started_at=t0 + datetime.timedelta(seconds=60),
+        started_at=t0 + datetime.timedelta(seconds=310),
         completed_at=t_b1,
         model="gemini-3.1-pro",
         fix_summary="ci_heal: suppressed false-positive KICS rule in main.tf",
     )
     assert state.sessions_by_prompt["0003-security-gates"].latest_conversation_id == "conv-B"
 
-    # 3. Second failure arrives 120s later (<= 240s TTL, lean) -> RESUME B!
+    # 3. Second failure arrives 120s later (< 300s TTL, < 350k ctx) -> RESUME B!
     r2 = decide_conversation_routing(
         state,
         "0003-security-gates",
@@ -479,7 +489,7 @@ def test_per_conversation_routing_transitions_and_exact_multi_session_summation(
     assert r2.conversation_id == "conv-B"
     assert r2.reason == "warm_lean"
 
-    # B completes its resumed turn in place (now 34 cumulative steps in B, 58k window)
+    # B completes its resumed turn in place (now 34 cumulative steps in B, 128k window)
     t_b2 = t_b1 + datetime.timedelta(seconds=150)
     record_conversation_turn(
         state,
@@ -487,7 +497,7 @@ def test_per_conversation_routing_transitions_and_exact_multi_session_summation(
         conversation_id="conv-B",
         kind="ci_heal",
         total_steps_snapshot=34,
-        current_context_tokens=58_000,
+        current_context_tokens=128_000,
         usage_snapshot=BilledUsage(
             input_tokens=36_000,
             cache_write_tokens=14_000,
@@ -507,7 +517,7 @@ def test_per_conversation_routing_transitions_and_exact_multi_session_summation(
         "conv-B",
     ]
 
-    # 4. Human review arrives 25 minutes later (1500s > PROMPT_CACHE_TTL_SECONDS=240) -> COLD CACHE!
+    # 4. Human review arrives 25 minutes later (1500s >= 300s TTL, 128k >= 120k) -> COLD CACHE!
     r3 = decide_conversation_routing(
         state,
         "0003-security-gates",
@@ -523,7 +533,7 @@ def test_per_conversation_routing_transitions_and_exact_multi_session_summation(
         state,
         prompt_slug="0003-security-gates",
         conversation_id="conv-C",
-        kind="review",
+        kind="review_feedback",
         total_steps_snapshot=14,
         current_context_tokens=35_000,
         usage_snapshot=BilledUsage(
@@ -541,7 +551,7 @@ def test_per_conversation_routing_transitions_and_exact_multi_session_summation(
     )
     save_daemon_session_state(state_file, state)
 
-    # Once C is promoted, older A and B are NEVER resumed; if C later hits 100k context -> fresh D
+    # Once C is promoted, older A and B are NEVER resumed; if C later hits 350k context -> fresh D
     state.sessions_by_prompt["0003-security-gates"].conversations[
         -1
     ].current_context_tokens = MAX_CONVERSATION_CONTEXT_TOKENS
@@ -553,7 +563,7 @@ def test_per_conversation_routing_transitions_and_exact_multi_session_summation(
     assert r4.resume is False
     assert r4.reason == "max_context_tokens"
     assert r4.conversation_id is None
-    assert PROMPT_CACHE_TTL_SECONDS == 240
+    assert PROMPT_CACHE_TTL_SECONDS == 300
     assert MAX_CONVERSATION_STEPS == 160
 
     # Verify exact multi-conversation summation across A + B + C

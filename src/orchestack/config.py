@@ -37,6 +37,20 @@ def _parse_int_env(value: str, var_name: str) -> int:
         raise ValueError(msg) from exc
 
 
+def _parse_path_list_env(value: str, base_dir: Path) -> list[Path]:
+    items: list[Path] = []
+    sep = "," if "," in value else os.pathsep
+    for raw_part in value.split(sep):
+        cleaned = raw_part.strip()
+        if not cleaned:
+            continue
+        cand = Path(cleaned).expanduser()
+        resolved = cand.resolve() if cand.is_absolute() else (base_dir / cand).resolve()
+        if resolved not in items:
+            items.append(resolved)
+    return items
+
+
 def detect_base_branch(repo_root: Path) -> str:
     """Auto-detect the repository's default base branch (`main`, `master`, etc.)."""
     try:
@@ -169,9 +183,13 @@ class RepoConfig:
     forge_project: str = ""
     agent_backend: str = ""
     agent_model: str = ""
-    prompt_cache_ttl_seconds: int = 240
+    kv_cache_ttl_seconds: int = 300
+    prompt_cache_ttl_seconds: int = 300
     max_conversation_steps: int = 160
-    max_conversation_context_tokens: int = 100_000
+    max_resume_context_tokens: int = 350_000
+    max_conversation_context_tokens: int = 350_000
+    cold_reprefill_context_tokens: int = 120_000
+    companion_repos: list[Path] = field(default_factory=list)
     heal_effort: str = "medium"
     auto_merge_base_branch: bool = False
 
@@ -185,6 +203,28 @@ class RepoConfig:
             self.agent_type = self.agent_backend
         elif not self.agent_backend:
             self.agent_backend = self.agent_type
+        if self.kv_cache_ttl_seconds != 300 and self.prompt_cache_ttl_seconds == 300:
+            self.prompt_cache_ttl_seconds = self.kv_cache_ttl_seconds
+        elif self.prompt_cache_ttl_seconds != 300 and self.kv_cache_ttl_seconds == 300:
+            self.kv_cache_ttl_seconds = self.prompt_cache_ttl_seconds
+        if (
+            self.max_resume_context_tokens != 350_000
+            and self.max_conversation_context_tokens == 350_000
+        ):
+            self.max_conversation_context_tokens = self.max_resume_context_tokens
+        elif (
+            self.max_conversation_context_tokens != 350_000
+            and self.max_resume_context_tokens == 350_000
+        ):
+            self.max_resume_context_tokens = self.max_conversation_context_tokens
+        self.companion_repos = [
+            (
+                Path(p).expanduser().resolve()
+                if Path(p).is_absolute()
+                else (self.repo_root / p).resolve()
+            )
+            for p in self.companion_repos
+        ]
 
     @property
     def queued_dir(self) -> Path:
@@ -272,9 +312,13 @@ def load_repo_config(
     require_pr_description: bool | None = None,
     auto_whitelist_collaborators: bool | None = None,
     trusted_authors: list[str] | None = None,
+    kv_cache_ttl_seconds: int | None = None,
     prompt_cache_ttl_seconds: int | None = None,
     max_conversation_steps: int | None = None,
+    max_resume_context_tokens: int | None = None,
     max_conversation_context_tokens: int | None = None,
+    cold_reprefill_context_tokens: int | None = None,
+    companion_repos: list[Path | str] | None = None,
     heal_effort: str | None = None,
     auto_merge_base_branch: bool | None = None,
     env: Mapping[str, str] | None = None,
@@ -420,17 +464,26 @@ def load_repo_config(
     else:
         final_trusted_authors = []
 
-    if prompt_cache_ttl_seconds is not None:
+    if kv_cache_ttl_seconds is not None:
+        final_cache_ttl = kv_cache_ttl_seconds
+    elif prompt_cache_ttl_seconds is not None:
         final_cache_ttl = prompt_cache_ttl_seconds
+    elif "ORCHESTACK_KV_CACHE_TTL_SECONDS" in environ:
+        final_cache_ttl = _parse_int_env(
+            environ["ORCHESTACK_KV_CACHE_TTL_SECONDS"],
+            "ORCHESTACK_KV_CACHE_TTL_SECONDS",
+        )
     elif "ORCHESTACK_PROMPT_CACHE_TTL_SECONDS" in environ:
         final_cache_ttl = _parse_int_env(
             environ["ORCHESTACK_PROMPT_CACHE_TTL_SECONDS"],
             "ORCHESTACK_PROMPT_CACHE_TTL_SECONDS",
         )
+    elif "kv_cache_ttl_seconds" in toml_data:
+        final_cache_ttl = int(toml_data["kv_cache_ttl_seconds"])
     elif "prompt_cache_ttl_seconds" in toml_data:
         final_cache_ttl = int(toml_data["prompt_cache_ttl_seconds"])
     else:
-        final_cache_ttl = 240
+        final_cache_ttl = 300
 
     if max_conversation_steps is not None:
         final_max_steps = max_conversation_steps
@@ -444,17 +497,64 @@ def load_repo_config(
     else:
         final_max_steps = 160
 
-    if max_conversation_context_tokens is not None:
+    if max_resume_context_tokens is not None:
+        final_max_ctx_tokens = max_resume_context_tokens
+    elif max_conversation_context_tokens is not None:
         final_max_ctx_tokens = max_conversation_context_tokens
+    elif "ORCHESTACK_MAX_RESUME_CONTEXT_TOKENS" in environ:
+        final_max_ctx_tokens = _parse_int_env(
+            environ["ORCHESTACK_MAX_RESUME_CONTEXT_TOKENS"],
+            "ORCHESTACK_MAX_RESUME_CONTEXT_TOKENS",
+        )
     elif "ORCHESTACK_MAX_CONVERSATION_CONTEXT_TOKENS" in environ:
         final_max_ctx_tokens = _parse_int_env(
             environ["ORCHESTACK_MAX_CONVERSATION_CONTEXT_TOKENS"],
             "ORCHESTACK_MAX_CONVERSATION_CONTEXT_TOKENS",
         )
+    elif "max_resume_context_tokens" in toml_data:
+        final_max_ctx_tokens = int(toml_data["max_resume_context_tokens"])
     elif "max_conversation_context_tokens" in toml_data:
         final_max_ctx_tokens = int(toml_data["max_conversation_context_tokens"])
     else:
-        final_max_ctx_tokens = 100_000
+        final_max_ctx_tokens = 350_000
+
+    if cold_reprefill_context_tokens is not None:
+        final_cold_reprefill_tokens = cold_reprefill_context_tokens
+    elif "ORCHESTACK_COLD_REPREFILL_CONTEXT_TOKENS" in environ:
+        final_cold_reprefill_tokens = _parse_int_env(
+            environ["ORCHESTACK_COLD_REPREFILL_CONTEXT_TOKENS"],
+            "ORCHESTACK_COLD_REPREFILL_CONTEXT_TOKENS",
+        )
+    elif "cold_reprefill_context_tokens" in toml_data:
+        final_cold_reprefill_tokens = int(toml_data["cold_reprefill_context_tokens"])
+    else:
+        final_cold_reprefill_tokens = 120_000
+
+    final_companion_repos: list[Path] = []
+    if companion_repos is not None:
+        for cp in companion_repos:
+            p_obj = Path(cp).expanduser()
+            resolved_cp = (
+                p_obj.resolve() if p_obj.is_absolute() else (resolved_root / p_obj).resolve()
+            )
+            if resolved_cp not in final_companion_repos:
+                final_companion_repos.append(resolved_cp)
+    elif "ORCHESTACK_COMPANION_REPOS" in environ:
+        final_companion_repos = _parse_path_list_env(
+            environ["ORCHESTACK_COMPANION_REPOS"],
+            resolved_root,
+        )
+    elif "companion_repos" in toml_data and isinstance(toml_data["companion_repos"], list):
+        for raw_cp in toml_data["companion_repos"]:
+            s_cp = str(raw_cp).strip()
+            if not s_cp:
+                continue
+            p_obj = Path(s_cp).expanduser()
+            resolved_cp = (
+                p_obj.resolve() if p_obj.is_absolute() else (resolved_root / p_obj).resolve()
+            )
+            if resolved_cp not in final_companion_repos:
+                final_companion_repos.append(resolved_cp)
 
     final_heal_effort = (
         heal_effort
@@ -492,9 +592,13 @@ def load_repo_config(
         require_pr_description=final_require_pr_description,
         auto_whitelist_collaborators=final_auto_whitelist,
         trusted_authors=final_trusted_authors,
+        kv_cache_ttl_seconds=final_cache_ttl,
         prompt_cache_ttl_seconds=final_cache_ttl,
         max_conversation_steps=final_max_steps,
+        max_resume_context_tokens=final_max_ctx_tokens,
         max_conversation_context_tokens=final_max_ctx_tokens,
+        cold_reprefill_context_tokens=final_cold_reprefill_tokens,
+        companion_repos=final_companion_repos,
         heal_effort=final_heal_effort,
         auto_merge_base_branch=final_auto_merge_base,
     )

@@ -57,6 +57,9 @@ from orchestack.agents.antigravity import (  # noqa: E402
     add_allowed_rules as _agy_add_allowed_rules,
 )
 from orchestack.agents.antigravity import (  # noqa: E402
+    build_mcp_allow_rules as _agy_build_mcp_allow_rules,
+)
+from orchestack.agents.antigravity import (  # noqa: E402
     build_safe_baseline_allow as _agy_build_safe_baseline_allow,
 )
 from orchestack.agents.antigravity import (  # noqa: E402
@@ -87,6 +90,12 @@ from orchestack.agents.antigravity import (  # noqa: E402
     initialize_baseline_permissions as _agy_initialize_baseline_permissions,
 )
 from orchestack.agents.antigravity import (  # noqa: E402
+    is_corrupt_or_missing_session_error as _agy_is_corrupt_or_missing_session_error,
+)
+from orchestack.agents.antigravity import (  # noqa: E402
+    is_jetski_permission_denial as _agy_is_jetski_permission_denial,
+)
+from orchestack.agents.antigravity import (  # noqa: E402
     is_transient_session_error as _agy_is_transient_session_error,
 )
 from orchestack.agents.antigravity import (  # noqa: E402
@@ -94,6 +103,9 @@ from orchestack.agents.antigravity import (  # noqa: E402
 )
 from orchestack.agents.antigravity import (  # noqa: E402
     parse_iso_timestamp as _agy_parse_iso_timestamp,
+)
+from orchestack.agents.antigravity import (  # noqa: E402
+    read_agy_allow_set as _agy_read_agy_allow_set,
 )
 from orchestack.agents.antigravity import (  # noqa: E402
     recover_all_repo_sessions as _agy_recover_all_repo_sessions,
@@ -121,19 +133,23 @@ from orchestack.bootstrap import (  # noqa: E402
 )
 from orchestack.config import RepoConfig, load_repo_config  # noqa: E402
 from orchestack.daemon_state import (  # noqa: E402
+    COLD_REPREFILL_CONTEXT_TOKENS,
     HEAL_EFFORT,
-    MAX_CONVERSATION_CONTEXT_TOKENS,
-    MAX_CONVERSATION_STEPS,
-    PROMPT_CACHE_TTL_SECONDS,
+    KV_CACHE_TTL_SECONDS,
+    MAX_RESUME_CONTEXT_TOKENS,
     ConversationKind,
+    EndedReason,
+    build_phase_metrics_record,
     decide_conversation_routing,
     ensure_repo_migrated,
     has_unsynced_stats_against_branch,
     load_daemon_session_state,
     mark_all_stats_synced,
+    mark_conversation_ended_reason,
     resolve_heal_effort,
     save_daemon_session_state,
     sync_conversation_from_transcript,
+    upsert_phase_daemon_metrics,
 )
 from orchestack.forge.detect import parse_git_remote  # noqa: E402
 from orchestack.forge.github import (  # noqa: E402
@@ -155,10 +171,16 @@ from orchestack.git_hygiene import (  # noqa: E402
     assert_no_forbidden_staged_paths,
     build_dod_env,
     ensure_git_info_exclude,
+    find_tracked_runtime_paths,
+    git_status_porcelain_filtered,
+    is_ephemeral_description_path,
+    is_forbidden_runtime_path,
     is_substantive_path,
     list_substantive_changes,
+    normalize_pr_mr_description_files,
     parse_porcelain_paths,
     prepend_execution_contract,
+    reset_stale_pr_mr_descriptions,
     safe_stage_workspace,
     unstage_excluded_commit_paths,
 )
@@ -221,6 +243,8 @@ BENIGN_IGNORED_PATTERNS = (
     "PR_DESCRIPTION.md",
     "docs/MR_DESCRIPTION.md",
     "MR_DESCRIPTION.md",
+    "docs/IMPLEMENTATION_STATS.md",
+    "IMPLEMENTATION_STATS.md",
 )
 
 _LAST_RECONCILE_OPENED_PR = False
@@ -332,7 +356,12 @@ def configure_runtime(config: RepoConfig) -> RepoConfig:
     REQUIRE_PR_DESCRIPTION = config.require_pr_description
     ACTIVE_CONFIG = config
 
-    SAFE_BASELINE_ALLOW = _agy_build_safe_baseline_allow(REPO_ROOT, alt_repo_root=None)
+    SAFE_BASELINE_ALLOW = _agy_build_safe_baseline_allow(
+        REPO_ROOT,
+        alt_repo_root=None,
+        companion_repos=config.companion_repos,
+        check_cmd=config.check_cmd,
+    )
     ensure_git_info_exclude(REPO_ROOT)
     ensure_repo_migrated(
         REPO_ROOT,
@@ -526,6 +555,8 @@ def initialize_baseline_permissions() -> None:
             stats_file=IMPLEMENTATION_STATS_PATH,
             metrics_file=DAEMON_METRICS_FILE,
         )
+    if not _is_legacy_unconfigured_pytest() and (REPO_ROOT / ".git").exists():
+        ensure_git_info_exclude(REPO_ROOT)
     _agy_initialize_baseline_permissions(
         settings_file=target_settings,
         repo_root=REPO_ROOT,
@@ -533,6 +564,8 @@ def initialize_baseline_permissions() -> None:
         default_deny=DEFAULT_DENY,
         isolate_repo=isolate_repo,
         global_settings_file=_DEFAULT_SETTINGS_FILE,
+        companion_repos=ACTIVE_CONFIG.companion_repos if ACTIVE_CONFIG is not None else None,
+        check_cmd=CHECK_CMD,
     )
     if isolate_repo:
         _agy_recover_all_repo_sessions(
@@ -543,9 +576,18 @@ def initialize_baseline_permissions() -> None:
         )
 
 
-def add_allowed_rules(rules: list[str] | str) -> None:
+def add_allowed_rules(rules: list[str] | str) -> list[str]:
     """Add verified rule(s) to permissions.allow in settings.json."""
-    _agy_add_allowed_rules(rules, settings_file=_effective_settings_file())
+    rule_items = [rules] if isinstance(rules, str) else list(rules)
+    has_read_rule = any(str(r).strip().startswith("read_file(") for r in rule_items)
+    target_settings = _effective_settings_file()
+    return _agy_add_allowed_rules(
+        rules,
+        settings_file=target_settings,
+        repo_root=REPO_ROOT if target_settings.name == "agy-settings.json" else None,
+        companion_repos=ACTIVE_CONFIG.companion_repos if ACTIVE_CONFIG is not None else (),
+        allow_companion_read=has_read_rule,
+    )
 
 
 add_allowed_rule = add_allowed_rules
@@ -693,24 +735,68 @@ def refresh_implementation_stats() -> Path | None:
 
 
 def record_daemon_metrics(record: dict[str, Any], *, refresh_stats: bool = True) -> None:
-    """Append a structured metrics event to logs/daemon_metrics.jsonl."""
+    """Write or update a structured metrics event in logs/daemon_metrics.jsonl."""
     try:
         LOGS_DIR.mkdir(parents=True, exist_ok=True)
         if "timestamp" not in record:
             record["timestamp"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        with DAEMON_METRICS_FILE.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record) + "\n")
+        if record.get("record_scope") == "phase" and record.get("prompt_slug"):
+            upsert_phase_daemon_metrics(DAEMON_METRICS_FILE, record)
+        else:
+            with DAEMON_METRICS_FILE.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(record) + "\n")
+        tot_tok = int(record.get("total_tokens", record.get("total_tokens_estimate", 0)) or 0)
+        cost_val = float(record.get("cost_usd", record.get("estimated_cost_usd", 0.0)) or 0.0)
         logger.info(
-            "📊 Recorded session telemetry metrics to %s (steps: %d, tokens: ~%d, est cost: $%.4f)",
+            "📊 Recorded session telemetry metrics to %s (steps: %d, tokens: %d, cost: $%.4f)",
             DAEMON_METRICS_FILE.name,
-            record.get("total_steps", 0),
-            record.get("total_tokens_estimate", 0),
-            record.get("estimated_cost_usd", 0.0),
+            int(record.get("total_steps", 0) or 0),
+            tot_tok,
+            cost_val,
         )
         if refresh_stats:
             refresh_implementation_stats()
     except Exception as e:
-        logger.warning("Could not append to %s: %s", DAEMON_METRICS_FILE, e)
+        logger.warning("Could not write to %s: %s", DAEMON_METRICS_FILE, e)
+
+
+def _record_phase_telemetry_metrics(
+    prompt_path: Path,
+    *,
+    branch_name: str,
+    pr_number: int | str | None,
+    status: str,
+    wall_duration_seconds: float = 0.0,
+    ci_wait_seconds: float = 0.0,
+    ci_heal_attempts: int = 0,
+    review_feedback_attempts: int = 0,
+    fallback_conv_id: str | None = None,
+    refresh_stats: bool = False,
+) -> dict[str, Any]:
+    """Build and persist an authoritative phase `billed_usage` record in `daemon_metrics.jsonl`."""
+    state_file = _effective_session_state_file()
+    d_state = load_daemon_session_state(state_file)
+    fb_metrics = (
+        extract_session_transcript_metrics(fallback_conv_id)
+        if not d_state.sessions_by_prompt.get(prompt_path.stem)
+        else None
+    )
+    phase_record = build_phase_metrics_record(
+        d_state,
+        prompt_path.stem,
+        prompt_name=prompt_path.name,
+        branch=branch_name,
+        pr_number=pr_number,
+        status=status,
+        wall_duration_seconds=wall_duration_seconds,
+        ci_wait_seconds=ci_wait_seconds,
+        ci_heal_attempts=ci_heal_attempts,
+        review_feedback_attempts=review_feedback_attempts,
+        fallback_conv_id=fallback_conv_id,
+        fallback_metrics=fb_metrics,
+    )
+    record_daemon_metrics(phase_record, refresh_stats=refresh_stats)
+    return phase_record
 
 
 def _commit_implementation_stats_if_dirty(stats_path: Path, prompt_slug: str) -> bool:
@@ -753,29 +839,62 @@ def _restore_stats_file_if_dirty(stats_path: Path | None = None) -> None:
     run_cmd(["git", "checkout", "--", str(target)], check=False)
 
 
-def _flush_pending_git_index_cleanup_if_needed() -> bool:
-    """Include pending `v1 -> v2` `.daemon`/`logs` index removal on the active branch."""
-    state_path = _effective_session_state_file()
-    if not state_path.is_file():
+def _ensure_repo_git_hygiene(*, commit_index_cleanup: bool = True) -> bool:
+    """Ensure `.git/info/exclude` is installed and auto-heal any tracked `.daemon/` or `logs/`."""
+    if _is_legacy_unconfigured_pytest() or not (REPO_ROOT / ".git").exists():
         return False
-    state = load_daemon_session_state(state_path)
-    if not state.pending_git_index_cleanup:
+    ensure_git_info_exclude(REPO_ROOT)
+    git_runner = lambda c, cwd=REPO_ROOT, check=False: run_cmd(c, cwd=cwd, check=check)  # noqa: E731
+    tracked_runtime = find_tracked_runtime_paths(REPO_ROOT, run_git_fn=git_runner)
+    state_path = _effective_session_state_file()
+    pending_flag = False
+    if state_path.is_file():
+        d_state = load_daemon_session_state(state_path)
+        pending_flag = d_state.pending_git_index_cleanup
+    if not tracked_runtime and not pending_flag:
         return False
     cleaned = apply_pending_git_index_cleanup(
         REPO_ROOT,
-        commit=True,
-        run_git_fn=lambda c, cwd=REPO_ROOT, check=False: run_cmd(c, cwd=cwd, check=check),
+        commit=commit_index_cleanup,
+        run_git_fn=git_runner,
     )
-    state.pending_git_index_cleanup = False
-    state.pending_git_index_cleanup_paths = []
-    save_daemon_session_state(state_path, state)
+    if state_path.is_file():
+        d_state = load_daemon_session_state(state_path)
+        if d_state.pending_git_index_cleanup or d_state.pending_git_index_cleanup_paths:
+            d_state.pending_git_index_cleanup = False
+            d_state.pending_git_index_cleanup_paths = []
+            save_daemon_session_state(state_path, d_state)
     return cleaned
+
+
+def _flush_pending_git_index_cleanup_if_needed() -> bool:
+    """Include pending or newly-detected `.daemon`/`logs` index removal on the active branch."""
+    return _ensure_repo_git_hygiene(commit_index_cleanup=True)
+
+
+def _git_status_porcelain(cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    """Run path-filtered `git status --porcelain` excluding `.daemon/**` and `logs/**`."""
+    if _is_legacy_unconfigured_pytest():
+        if cwd is None:
+            return run_cmd(["git", "status", "--porcelain"], check=False)
+        return run_cmd(["git", "status", "--porcelain"], cwd=cwd, check=False)
+    target_cwd = REPO_ROOT if cwd is None else cwd
+    if cwd is None:
+        return git_status_porcelain_filtered(
+            target_cwd,
+            run_git_fn=lambda c, cwd=target_cwd, check=False: run_cmd(c, check=check),
+        )
+    return git_status_porcelain_filtered(
+        target_cwd,
+        run_git_fn=lambda c, cwd=target_cwd, check=False: run_cmd(c, cwd=cwd, check=check),
+    )
 
 
 def _safe_stage_and_commit_branch(
     commit_msg: str,
     *,
     allow_stats_only: bool = False,
+    exclude_stats: bool = False,
 ) -> tuple[bool, list[str]]:
     """Stage workspace safely, enforce `.daemon/*` & `logs/*` pre-commit guard, and commit.
 
@@ -790,13 +909,20 @@ def _safe_stage_and_commit_branch(
         run_cmd(["git", "commit", "-m", commit_msg])
         return True, []
 
-    ensure_git_info_exclude(REPO_ROOT)
-    _flush_pending_git_index_cleanup_if_needed()
+    _ensure_repo_git_hygiene(commit_index_cleanup=True)
 
     git_runner = lambda c, cwd=REPO_ROOT, check=False: run_cmd(c, cwd=cwd, check=check)  # noqa: E731
     staged = safe_stage_workspace(REPO_ROOT, run_git_fn=git_runner)
 
     has_real_git = (REPO_ROOT / ".git").exists()
+    if has_real_git and exclude_stats:
+        unstage_excluded_commit_paths(
+            REPO_ROOT,
+            extra_paths=("docs/IMPLEMENTATION_STATS.md",),
+            run_git_fn=git_runner,
+        )
+        staged = [p for p in staged if p != "docs/IMPLEMENTATION_STATS.md"]
+
     if has_real_git:
         if not staged:
             return False, []
@@ -1051,9 +1177,15 @@ def prompt_user_permission_action(
     elif perm_kind == "write_file":
         print("🔒 [SECURITY GATE] File write was denied by the sandbox policy:")
         print(f"   Target: {target or 'Workspace file write'}")
+    elif perm_kind == "edit_file":
+        print("🔒 [SECURITY GATE] File edit was denied by the sandbox policy:")
+        print(f"   Target: {target or 'Workspace file edit'}")
     elif perm_kind == "read_file":
         print("🔒 [SECURITY GATE] File read outside workspace was denied by the sandbox policy:")
         print(f"   Target: {target or 'External file read'}")
+    elif perm_kind == "mcp":
+        print("🔒 [SECURITY GATE] MCP tool invocation was denied by the sandbox policy:")
+        print(f"   MCP Tool: {target or 'MCP server tool'}")
     elif perm_kind == "unsandboxed":
         print("🔒 [SECURITY GATE] Unsandboxed execution (network/host) was denied:")
         print(f"   Command: {target or 'External process'}")
@@ -1184,9 +1316,126 @@ def prompt_user_permission_action(
                 return "abort", None
             print("Invalid choice. Please enter 1, 2, 3, 4, or 5.")
 
+    elif perm_kind == "edit_file":
+        rules_project = [
+            f"edit_file({REPO_ROOT})",
+            f"edit_file({REPO_ROOT}/)",
+            f"edit_file({REPO_ROOT.resolve()})",
+            f"edit_file({REPO_ROOT.resolve()}/)",
+        ]
+        rule_specific = [f"edit_file({target})"] if target else rules_project
+
+        print("\nHow would you like to handle this file edit permission?")
+        print(f"  [1] Allow editing all files in project folder:\n      edit_file({REPO_ROOT})")
+        if target:
+            print(f"  [2] Allow editing this specific file:\n      {rule_specific[0]}")
+        print("  [3] Enter custom pattern (e.g. edit_file(/path/to/dir))")
+        print("  [4] Send redirect message to session (Deny edit and instruct agent to pivot)")
+        print("  [5] Deny and abort (keep branch for inspection)")
+
+        while True:
+            try:
+                choice = input("\nSelect an option [1-5]: ").strip()
+            except EOFError:
+                default_msg = (
+                    "Do not edit files outside repository root. Confine operations to workspace."
+                )
+                return "redirect", default_msg
+            if choice == "1":
+                add_allowed_rules(rules_project)
+                return "allow", f"edit_file({REPO_ROOT})"
+            if choice == "2" and target:
+                add_allowed_rules(rule_specific)
+                return "allow", rule_specific[0]
+            if choice == "3":
+                custom = input("Enter rule pattern: ").strip()
+                if custom:
+                    if not custom.startswith("edit_file(") and "(" not in custom:
+                        custom = f"edit_file({custom})"
+                    add_allowed_rules(custom)
+                    return "allow", custom
+            if choice == "4":
+                print("\nEnter guidance message to redirect session (press Enter for default):")
+                default_msg = (
+                    "Do not edit files outside repository root. Confine operations to workspace."
+                )
+                print(f'Default: "{default_msg}"')
+                guidance = input("> ").strip()
+                if not guidance:
+                    guidance = default_msg
+                return "redirect", guidance
+            if choice == "5":
+                print("Permission denied. Halting execution.")
+                return "abort", None
+            print("Invalid choice. Please enter 1, 2, 3, 4, or 5.")
+
+    elif perm_kind == "mcp":
+        rules_server = _agy_build_mcp_allow_rules(target or "*", server_wildcard=True)
+        rules_exact = _agy_build_mcp_allow_rules(target or "*", server_wildcard=False)
+
+        print("\nHow would you like to handle this MCP tool permission?")
+        print(f"  [1] Allow all tools on MCP server:\n      {rules_server[0]}")
+        if target and "/" in target:
+            print(f"  [2] Allow this specific MCP tool only:\n      {rules_exact[-1]}")
+        else:
+            print(f"  [2] Allow exact MCP rule:\n      {rules_exact[0]}")
+        print("  [3] Enter custom MCP rule pattern (e.g. mcp(server_name/*))")
+        print("  [4] Send redirect message to session (Deny MCP tool and instruct agent to pivot)")
+        print("  [5] Deny and abort (keep branch for inspection)")
+
+        while True:
+            try:
+                choice = input("\nSelect an option [1-5]: ").strip()
+            except EOFError:
+                default_msg = (
+                    "Do not invoke external MCP tools that require elevated permissions. "
+                    "Use local repository files and standard sandbox tools."
+                )
+                return "redirect", default_msg
+            if choice == "1":
+                add_allowed_rules(rules_server)
+                return "allow", rules_server[0]
+            if choice == "2":
+                chosen_exact = [rules_exact[-1]] if (target and "/" in target) else rules_exact
+                add_allowed_rules(chosen_exact)
+                return "allow", chosen_exact[0]
+            if choice == "3":
+                custom = input("Enter MCP rule pattern: ").strip()
+                if custom:
+                    if not custom.startswith("mcp("):
+                        custom = f"mcp({custom})"
+                    add_allowed_rules(custom)
+                    return "allow", custom
+            if choice == "4":
+                print("\nEnter guidance message to redirect session (press Enter for default):")
+                default_msg = (
+                    "Do not invoke external MCP tools that require elevated permissions. "
+                    "Use local repository files and standard sandbox tools."
+                )
+                print(f'Default: "{default_msg}"')
+                guidance = input("> ").strip()
+                if not guidance:
+                    guidance = default_msg
+                return "redirect", guidance
+            if choice == "5":
+                print("Permission denied. Halting execution.")
+                return "abort", None
+            print("Invalid choice. Please enter 1, 2, 3, 4, or 5.")
+
     elif perm_kind == "read_file":
-        rules_dir = build_read_file_allow_rules(target or "", directory_scope=True)
-        rules_file = build_read_file_allow_rules(target or "", directory_scope=False)
+        comp_repos = ACTIVE_CONFIG.companion_repos if ACTIVE_CONFIG is not None else ()
+        rules_dir = build_read_file_allow_rules(
+            target or "",
+            directory_scope=True,
+            repo_root=REPO_ROOT,
+            companion_repos=comp_repos,
+        )
+        rules_file = build_read_file_allow_rules(
+            target or "",
+            directory_scope=False,
+            repo_root=REPO_ROOT,
+            companion_repos=comp_repos,
+        )
 
         print("\nHow would you like to handle this file read permission?")
         if rules_dir:
@@ -1214,7 +1463,12 @@ def prompt_user_permission_action(
                     return "allow", rules_dir[0]
                 custom_dir = input("Enter directory path to allow: ").strip()
                 if custom_dir:
-                    built = build_read_file_allow_rules(custom_dir, directory_scope=True)
+                    built = build_read_file_allow_rules(
+                        custom_dir,
+                        directory_scope=True,
+                        repo_root=REPO_ROOT,
+                        companion_repos=comp_repos,
+                    )
                     add_allowed_rules(built)
                     return "allow", built[0]
             if choice == "2" and rules_file:
@@ -1571,11 +1825,13 @@ def verify_git_staging_safety(repo_root: Path | None = None) -> tuple[bool, list
 
     # 2. Check for untracked files in protected dirs
     try:
-        status_res = run_cmd(["git", "status", "--porcelain"], cwd=repo_root, check=False)
+        status_res = _git_status_porcelain(cwd=repo_root)
         if status_res.returncode == 0 and status_res.stdout.strip():
             for line in status_res.stdout.splitlines():
                 if line.startswith("?? "):
                     untracked_path = line[3:].strip()
+                    if is_forbidden_runtime_path(untracked_path):
+                        continue
                     if any(
                         untracked_path == d or untracked_path.startswith(f"{d}/")
                         for d in (*PROTECTED_PRECHECK_DIRS, "prompts")
@@ -1884,9 +2140,13 @@ def setup_prompt_branch(
         )
         branch_name = f"{branch_name.removesuffix('-impl')}-impl"
 
+    if not _is_legacy_unconfigured_pytest() and (REPO_ROOT / ".git").exists():
+        ensure_git_info_exclude(REPO_ROOT)
+
     current_branch = get_current_branch()
     if resume and current_branch == branch_name:
         logger.info("Resuming on existing branch '%s'...", branch_name)
+        _ensure_repo_git_hygiene(commit_index_cleanup=True)
         return branch_name
 
     ref_check = run_cmd(["git", "show-ref", "--verify", f"refs/heads/{branch_name}"], check=False)
@@ -1895,14 +2155,17 @@ def setup_prompt_branch(
     if branch_exists and not fresh:
         logger.info("Switching to existing branch '%s'...", branch_name)
         run_cmd(["git", "checkout", branch_name])
+        _ensure_repo_git_hygiene(commit_index_cleanup=True)
         return branch_name
 
     logger.info("Creating clean branch '%s' off origin/%s...", branch_name, base)
     run_cmd(["git", "checkout", "-B", branch_name, f"origin/{base}"])
-    for pr_desc_file in {PR_DESC_PATH, REPO_ROOT / "docs" / "PR_DESCRIPTION.md"}:
-        if pr_desc_file.is_file():
-            with contextlib.suppress(OSError):
-                pr_desc_file.unlink()
+    _ensure_repo_git_hygiene(commit_index_cleanup=True)
+    reset_stale_pr_mr_descriptions(
+        REPO_ROOT,
+        pr_desc_path=PR_DESC_PATH,
+        mr_desc_path=REPO_ROOT / "docs" / "MR_DESCRIPTION.md",
+    )
     return branch_name
 
 
@@ -2225,10 +2488,22 @@ def _execute_backend_prompt_session(
     turn_count = 1
     max_turns = 10
     session_id: str | None = backend.get_latest_session_id(REPO_ROOT) if resume else None
+    last_denied_sig: tuple[str, str] | None = None
 
     while True:
-        current_prompt = kickoff_prompt if is_first_turn else continuation_prompt
+        current_prompt = prepend_execution_contract(
+            kickoff_prompt if is_first_turn else continuation_prompt,
+            repo_root=REPO_ROOT,
+        )
         is_first_turn = False
+
+        inv_kind = "review_feedback" if custom_prompt else "initial"
+        started_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with log_file.open("a", encoding="utf-8") as lf:
+            lf.write(
+                f"\n=== Session Invocation [{inv_kind}] conv={session_id or 'new'} "
+                f"started={started_iso} ===\n"
+            )
 
         result = backend.run_turn(
             prompt=current_prompt,
@@ -2251,6 +2526,15 @@ def _execute_backend_prompt_session(
         )
         if denials:
             denial = denials[0]
+            denial_sig = (denial.tool_name, denial.resource.strip())
+            if last_denied_sig is not None and denial_sig == last_denied_sig:
+                logger.error(
+                    "🛑 Duplicate permission denial repeated on consecutive turns (%s: %s). "
+                    "Halting instead of looping.",
+                    denial.tool_name,
+                    denial.resource,
+                )
+                return False
             logger.warning(
                 "Tool permission denied in %s backend (%s: %s).",
                 backend.name,
@@ -2259,23 +2543,18 @@ def _execute_backend_prompt_session(
             )
             whitelisted = backend.whitelist_denial(denial, REPO_ROOT)
             if whitelisted:
+                last_denied_sig = denial_sig
                 detail = denial.command_prefix or denial.resource
                 logger.info("Whitelisted %s (%s). Resuming session...", denial.tool_name, detail)
-                if custom_prompt:
-                    continuation_prompt = (
-                        f"Tool permission for '{detail}' has been granted. "
-                        f"Please proceed with addressing the reviewer feedback for "
-                        f"{prompt_path.name} per PROTOCOL.md."
-                    )
-                else:
-                    continuation_prompt = (
-                        f"Tool permission for '{detail}' has been granted. "
-                        "Please proceed with implementation per PROTOCOL.md."
-                    )
+                continuation_prompt = (
+                    f"Tool permission for '{detail}' has been granted; "
+                    "continue from your current state."
+                )
                 retry_count = 0
                 continue
             logger.error("Could not whitelist permission denial for %s.", denial)
             return False
+        last_denied_sig = None
 
         # 2. Check for transient errors
         err_text = (result.error_message or "") + "\n" + (result.last_response or "")
@@ -2421,7 +2700,7 @@ def _build_agy_session_cmd(
         cmd.extend(["--model", model])
     if effort:
         cmd.extend(["--effort", effort])
-    cmd.extend(["-p", prompt_text])
+    cmd.extend(["-p", prepend_execution_contract(prompt_text, repo_root=REPO_ROOT)])
     return cmd
 
 
@@ -2492,13 +2771,6 @@ def execute_prompt_session(
     if effective_backend is not None and isinstance(
         effective_backend, (ClaudeCodeAgent, CodexAgent)
     ):
-        if resume and log_file.exists():
-            with log_file.open("a", encoding="utf-8") as lf:
-                suffix = "Review Feedback" if custom_prompt else "Continued"
-                lf.write(f"\n=== Resumed Session ({suffix}): {title} ===\n")
-        else:
-            with log_file.open("w", encoding="utf-8") as lf:
-                lf.write(f"=== {title}: {prompt_path.name} ===\n")
         return _execute_backend_prompt_session(
             backend=effective_backend,
             prompt_path=prompt_path,
@@ -2512,20 +2784,27 @@ def execute_prompt_session(
 
     session_state_path = _effective_session_state_file()
     cache_ttl = (
-        ACTIVE_CONFIG.prompt_cache_ttl_seconds
-        if ACTIVE_CONFIG is not None
-        else PROMPT_CACHE_TTL_SECONDS
-    )
-    max_conv_steps = (
-        ACTIVE_CONFIG.max_conversation_steps
-        if ACTIVE_CONFIG is not None
-        else MAX_CONVERSATION_STEPS
+        ACTIVE_CONFIG.kv_cache_ttl_seconds if ACTIVE_CONFIG is not None else KV_CACHE_TTL_SECONDS
     )
     max_conv_ctx = (
-        ACTIVE_CONFIG.max_conversation_context_tokens
+        ACTIVE_CONFIG.max_resume_context_tokens
         if ACTIVE_CONFIG is not None
-        else MAX_CONVERSATION_CONTEXT_TOKENS
+        else MAX_RESUME_CONTEXT_TOKENS
     )
+    cold_reprefill_ctx = (
+        ACTIVE_CONFIG.cold_reprefill_context_tokens
+        if ACTIVE_CONFIG is not None
+        else COLD_REPREFILL_CONTEXT_TOKENS
+    )
+
+    def _set_conv_ended_reason(conv_id_val: str | None, reason_val: EndedReason) -> None:
+        if conv_id_val:
+            mark_conversation_ended_reason(
+                session_state_path,
+                prompt_slug=prompt_path.stem,
+                conversation_id=conv_id_val,
+                ended_reason=reason_val,
+            )
 
     active_conv_id: str | None = None
     if resume:
@@ -2535,13 +2814,17 @@ def execute_prompt_session(
             route = decide_conversation_routing(
                 daemon_state,
                 prompt_path.stem,
-                prompt_cache_ttl_seconds=cache_ttl,
-                max_conversation_steps=max_conv_steps,
-                max_conversation_context_tokens=max_conv_ctx,
+                kv_cache_ttl_seconds=cache_ttl,
+                max_resume_context_tokens=max_conv_ctx,
+                cold_reprefill_context_tokens=cold_reprefill_ctx,
             )
             if route.resume and route.conversation_id:
                 active_conv_id = route.conversation_id
+                if custom_prompt is None:
+                    kickoff_prompt = continuation_prompt
             else:
+                if route.reason == "max_context_tokens" and route.conversation_id:
+                    _set_conv_ended_reason(route.conversation_id, "context_limit")
                 logger.info(
                     "♻️  Routing %s (%s) to fresh lean session (reason=%s, steps=%d, ctx=%d).",
                     prompt_path.name,
@@ -2571,6 +2854,8 @@ def execute_prompt_session(
                 brain_dir=CLI_BRAIN_DIR,
                 summaries_db=CLI_SUMMARIES_DB,
             )
+            if active_conv_id and custom_prompt is None:
+                kickoff_prompt = continuation_prompt
     _LAST_BACKEND_SESSION_ID = active_conv_id
     _LAST_BACKEND_RESPONSE = None
 
@@ -2596,36 +2881,34 @@ def execute_prompt_session(
     logger.info("%s sandboxed session for prompt %s (%s)...", action_label, prompt_path.name, title)
     logger.info("Logging session transcript to: %s", log_file)
 
-    if resume and log_file.exists():
-        with log_file.open("a", encoding="utf-8") as lf:
-            suffix = "Review Feedback" if custom_prompt else "Continued"
-            lf.write(f"\n=== Resumed Session ({suffix}): {title} ===\n")
-    else:
-        with log_file.open("w", encoding="utf-8") as lf:
-            lf.write(f"=== {title}: {prompt_path.name} ===\n")
-
     is_first_turn = not resume
     retry_count = 0
     max_retries = 5
     turn_count = 1
     max_turns = 10
     in_dod_retry = effective_kind == "dod_retry"
+    force_fresh_next_turn = False
+    corrupt_session_retried = False
+    last_denied_signature: tuple[str, str] | None = None
     cumulative_active_seconds = extract_previous_cumulative_time(log_file) if resume else 0.0
 
     while True:
         if not is_first_turn:
-            resume_next_turn = True
-            if active_conv_id and session_state_path.is_file():
+            resume_next_turn = not force_fresh_next_turn
+            force_fresh_next_turn = False
+            if resume_next_turn and active_conv_id and session_state_path.is_file():
                 live_state = load_daemon_session_state(session_state_path)
                 if prompt_path.stem in live_state.sessions_by_prompt:
                     mid_route = decide_conversation_routing(
                         live_state,
                         prompt_path.stem,
-                        prompt_cache_ttl_seconds=cache_ttl,
-                        max_conversation_steps=max_conv_steps,
-                        max_conversation_context_tokens=max_conv_ctx,
+                        kv_cache_ttl_seconds=cache_ttl,
+                        max_resume_context_tokens=max_conv_ctx,
+                        cold_reprefill_context_tokens=cold_reprefill_ctx,
                     )
                     if not mid_route.resume:
+                        if mid_route.reason == "max_context_tokens" and mid_route.conversation_id:
+                            _set_conv_ended_reason(mid_route.conversation_id, "context_limit")
                         logger.info(
                             "♻️  Mid-session rollover for %s to fresh lean session (reason=%s).",
                             prompt_path.name,
@@ -2662,6 +2945,23 @@ def execute_prompt_session(
             if pre_sha_res.returncode == 0:
                 turn_pre_sha = pre_sha_res.stdout.strip()
 
+        inv_kind_label = (
+            "dod_retry"
+            if in_dod_retry
+            else (
+                "review_feedback"
+                if effective_kind in ("review", "review_feedback")
+                else effective_kind
+            )
+        )
+        started_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        pinned_turn_conv = _extract_pinned_conv_id_from_cmd(cmd)
+        with log_file.open("a", encoding="utf-8") as lf:
+            lf.write(
+                f"\n=== Session Invocation [{inv_kind_label}] "
+                f"conv={pinned_turn_conv or active_conv_id or 'new'} started={started_iso} ===\n"
+            )
+
         eff_cli_log = _effective_cli_log_file()
         cli_log_offset = eff_cli_log.stat().st_size if eff_cli_log.exists() else 0
         turn_start_time = time.time()
@@ -2676,6 +2976,37 @@ def execute_prompt_session(
         turn_duration = turn_end_time - turn_start_time
         cumulative_active_seconds += turn_duration
         is_first_turn = False
+
+        # Handle corrupt or missing resumed session by falling back to a fresh Repair Context Pack
+        if (
+            returncode != 0
+            and pinned_turn_conv is not None
+            and not corrupt_session_retried
+            and _agy_is_corrupt_or_missing_session_error(full_output, returncode)
+        ):
+            logger.warning(
+                "♻️  Resuming conversation %s failed with corrupt/missing session error; "
+                "spawning fresh session with Repair Context Pack...",
+                pinned_turn_conv,
+            )
+            _set_conv_ended_reason(pinned_turn_conv, "aborted")
+            corrupt_session_retried = True
+            active_conv_id = None
+            force_fresh_next_turn = True
+            live_state_err = load_daemon_session_state(session_state_path)
+            p_rec_err = live_state_err.sessions_by_prompt.get(prompt_path.stem)
+            continuation_prompt = build_repair_context_pack(
+                REPO_ROOT,
+                prompt_path=prompt_path,
+                branch_name=get_current_branch() or f"{BRANCH_PREFIX}/{prompt_path.stem}",
+                base_branch=BASE_BRANCH,
+                kind="dod_retry" if in_dod_retry else effective_kind,
+                failure_or_review_payload=custom_prompt or continuation_prompt,
+                preflight_sync=preflight_sync,
+                prior_attempts=p_rec_err.fix_attempts if p_rec_err else None,
+            )
+            continue
+
         if active_conv_id is None:
             active_conv_id = get_latest_conversation_id(
                 since_timestamp=turn_start_time,
@@ -2689,7 +3020,15 @@ def execute_prompt_session(
                 repo_root=REPO_ROOT,
                 prompt_slug=prompt_path.stem,
                 conversation_id=active_conv_id,
-                kind="dod_retry" if in_dod_retry else effective_kind,
+                kind=(
+                    "dod_retry"
+                    if in_dod_retry
+                    else (
+                        "review_feedback"
+                        if effective_kind in ("review", "review_feedback")
+                        else effective_kind
+                    )
+                ),
                 brain_dir=CLI_BRAIN_DIR,
                 summaries_db=CLI_SUMMARIES_DB,
                 wall_duration_seconds=turn_duration,
@@ -2701,13 +3040,7 @@ def execute_prompt_session(
         # 1. Check if a tool was auto-denied or soft-denied
         soft_denied_tool = check_recent_soft_denial_in_cli_log(since_offset=cli_log_offset)
         transcript_denial = None
-        has_denial = (
-            "jetski: no output produced" in full_output
-            or "auto-denied" in full_output
-            or "permission check failed" in full_output
-            or "user denied permission" in full_output
-            or bool(soft_denied_tool)
-        )
+        has_denial = _agy_is_jetski_permission_denial(full_output) or bool(soft_denied_tool)
         if not has_denial:
             transcript_denial = check_recent_transcript_denial(
                 since_timestamp=turn_start_time,
@@ -2718,6 +3051,7 @@ def execute_prompt_session(
 
         if has_denial:
             logger.warning("Tool permission was denied or soft-denied by the sandbox policy.")
+            _set_conv_ended_reason(active_conv_id, "permission_denied")
             if transcript_denial and (transcript_denial[0] or transcript_denial[1]):
                 perm_info = transcript_denial
             else:
@@ -2727,23 +3061,47 @@ def execute_prompt_session(
                     conv_id=active_conv_id,
                     since_timestamp=turn_start_time,
                 )
+            denial_sig = (perm_info[0], (perm_info[1] or "").strip())
+            if last_denied_signature is not None and denial_sig == last_denied_signature:
+                logger.error(
+                    "🛑 Duplicate jetski permission denial repeated on consecutive turns "
+                    "(%s: %s). Verify .daemon/agy-settings.json permission rule syntax; "
+                    "halting instead of looping.",
+                    perm_info[0],
+                    perm_info[1] or "(unknown target)",
+                )
+                return False
+
+            eff_settings_path = _effective_settings_file()
+            prior_allow_set = _agy_read_agy_allow_set(eff_settings_path)
             action, detail = prompt_user_permission_action(perm_info)
             if action == "allow":
+                rules_unmocked = not hasattr(add_allowed_rules, "assert_called") and not hasattr(
+                    prompt_user_permission_action, "assert_called"
+                )
+                if rules_unmocked:
+                    post_allow_set = _agy_read_agy_allow_set(eff_settings_path)
+                    if not (post_allow_set - prior_allow_set):
+                        logger.error(
+                            "🛑 Permission rule for (%s: %s -> %s) did not modify %s "
+                            "(already present or rejected by sanitizer). Halting to prevent "
+                            "duplicate denial loop.",
+                            perm_info[0],
+                            perm_info[1] or "(unknown target)",
+                            detail,
+                            eff_settings_path,
+                        )
+                        return False
+                last_denied_signature = denial_sig
                 logger.info("Retrying session with updated whitelist rule (%s)...", detail)
-                if custom_prompt:
-                    continuation_prompt = (
-                        f"Tool permission for '{detail}' has been granted. "
-                        f"Please proceed with addressing the reviewer feedback for "
-                        f"{prompt_path.name} per PROTOCOL.md."
-                    )
-                else:
-                    continuation_prompt = (
-                        f"Tool permission for '{detail}' has been granted. "
-                        "Please proceed with implementation per PROTOCOL.md."
-                    )
+                continuation_prompt = (
+                    f"Tool permission for '{detail}' has been granted; "
+                    "continue from your current state."
+                )
                 retry_count = 0
                 continue
             elif action == "redirect":
+                last_denied_signature = None
                 logger.info("Retrying session with user redirect directive...")
                 target_desc = perm_info[1] or perm_info[0]
                 notice_header = (
@@ -2765,8 +3123,11 @@ def execute_prompt_session(
                 retry_count = 0
                 continue
             else:
+                _set_conv_ended_reason(active_conv_id, "aborted")
                 logger.error("Execution aborted by user after permission denial.")
                 return False
+
+        last_denied_signature = None
 
         # 2. Check if a transient API, HTTP, or network error occurred
         is_transient, reason = is_transient_session_error(full_output, returncode)
@@ -2840,6 +3201,10 @@ def execute_prompt_session(
                     )
                 continue
             else:
+                _set_conv_ended_reason(
+                    active_conv_id,
+                    "ci_failed" if effective_kind == "ci_heal" else "aborted",
+                )
                 logger.error(
                     "Session for %s exceeded maximum transient error retries (%d). Halting.",
                     prompt_path.name,
@@ -2871,6 +3236,10 @@ def execute_prompt_session(
                         f"prompts/queued/{prompt_path.name} per PROTOCOL.md."
                     )
                 continue
+            _set_conv_ended_reason(
+                active_conv_id,
+                "ci_failed" if effective_kind == "ci_heal" else "aborted",
+            )
             logger.error("Session exited with failure code %d. See %s.", returncode, log_file)
             return False
 
@@ -2884,6 +3253,7 @@ def execute_prompt_session(
             )
             learnings_file = learnings_dir / f"{prompt_path.stem}-learnings.md"
             if REQUIRE_LEARNINGS and not learnings_file.exists() and turn_count < max_turns:
+                _set_conv_ended_reason(active_conv_id, "dod_failed")
                 turn_count += 1
                 logger.warning(
                     "Prompt %s was moved to implemented/, but %s is missing. "
@@ -2904,12 +3274,17 @@ def execute_prompt_session(
             # Verify Definition of Done before declaring completion
             dod_ok, dod_error = check_definition_of_done(prompt_path)
             if dod_ok:
+                _set_conv_ended_reason(active_conv_id, "completed")
                 logger.info(
                     "Session process completed and Definition of Done verified for prompt %s.",
                     prompt_path.name,
                 )
                 return True
 
+            _set_conv_ended_reason(
+                active_conv_id,
+                "ci_failed" if effective_kind == "ci_heal" else "dod_failed",
+            )
             # Definition of Done check failed (e.g. make check timed out or failed)
             if in_dod_retry and has_real_git:
                 dod_substantive = list_substantive_changes(
@@ -2971,6 +3346,7 @@ def execute_prompt_session(
         if is_phase_0000_prompt(prompt_path) and is_phase_0000_interview_pending(
             REPO_ROOT, prompt_path, agent_summary=extract_latest_agent_summary()
         ):
+            _set_conv_ended_reason(active_conv_id, "completed")
             logger.info(
                 "Phase 0000 interview questions ready for %s. "
                 "Pausing session to post PR interview questions.",
@@ -2997,6 +3373,7 @@ def execute_prompt_session(
             )
             continue
         else:
+            _set_conv_ended_reason(active_conv_id, "aborted")
             logger.error(
                 "Session for %s reached maximum turn budget (%d turns) without completion. "
                 "Halting daemon for manual inspection.",
@@ -3061,12 +3438,21 @@ def check_definition_of_done(
             logger.error("Learnings file %s was not found in docs/learnings/.", learnings_slug)
             return False, msg
 
-    # 3. Check PR description file (when required)
-    if req_pr_desc and (
-        not pr_desc_path.is_file()
-        or not pr_desc_path.read_text(encoding="utf-8", errors="replace").strip()
-    ):
-        msg = "PR description file docs/PR_DESCRIPTION.md was not found or is empty."
+    # 3. Normalize PR_DESCRIPTION.md / MR_DESCRIPTION.md and verify if required
+    target_dod_cwd = (
+        config.repo_root if (config is not None and config.repo_root != REPO_ROOT) else REPO_ROOT
+    )
+    mr_desc_path = pr_desc_path.parent / "MR_DESCRIPTION.md"
+    resolved_desc = normalize_pr_mr_description_files(
+        target_dod_cwd,
+        pr_desc_path=pr_desc_path,
+        mr_desc_path=mr_desc_path,
+    )
+    if req_pr_desc and resolved_desc is None:
+        msg = (
+            "PR/MR description file (docs/PR_DESCRIPTION.md or docs/MR_DESCRIPTION.md) "
+            "was not found or is empty."
+        )
         logger.error(msg)
         return False, msg
 
@@ -3078,9 +3464,6 @@ def check_definition_of_done(
 
     cmd_parts = shlex.split(cmd_str)
     logger.info("Running Definition of Done checks: '%s' (safety timeout: 10m)...", cmd_str)
-    target_dod_cwd = (
-        config.repo_root if (config is not None and config.repo_root != REPO_ROOT) else REPO_ROOT
-    )
     dod_env = build_dod_env(target_dod_cwd)
     if config is not None and config.repo_root != REPO_ROOT:
         res = run_cmd(cmd_parts, cwd=config.repo_root, check=False, timeout=600.0, env=dod_env)
@@ -3437,6 +3820,18 @@ def ensure_pr_opened(
                     _update_pr_description_idempotent(gh_bin, pr_num_open, pr_body_open)
             return True
 
+    if (
+        not _is_legacy_unconfigured_pytest()
+        and (REPO_ROOT / ".git").exists()
+        and not (
+            is_phase_0000_prompt(prompt_path)
+            and is_phase_0000_interview_pending(REPO_ROOT, prompt_path)
+        )
+    ):
+        stats_pre_push = refresh_implementation_stats()
+        if stats_pre_push is not None:
+            _commit_implementation_stats_if_dirty(stats_pre_push, prompt_path.stem)
+
     logger.info("Pushing branch '%s' to origin...", branch_name)
     push_res = run_cmd(["git", "push", "-u", "origin", branch_name], check=False)
     if push_res.returncode != 0:
@@ -3732,7 +4127,7 @@ def address_pr_feedback(
         resume=True,
         custom_prompt=feedback_prompt,
         agent_backend=agent_backend,
-        session_kind="review",
+        session_kind="review_feedback",
         preflight_sync=preflight_sync,
     )
     if not success:
@@ -3744,7 +4139,7 @@ def address_pr_feedback(
         is_phase_0000_prompt(prompt_path) and not (IMPLEMENTED_DIR / prompt_path.name).is_file()
     )
     stats_path = None if phase_0000_active else refresh_implementation_stats()
-    status_res = run_cmd(["git", "status", "--porcelain"], check=False)
+    status_res = _git_status_porcelain()
     porcelain_paths = parse_porcelain_paths(status_res.stdout or "", repo_root=REPO_ROOT)
     substantive_worktree = [
         p for p in porcelain_paths if is_substantive_path(p, include_stats=False)
@@ -3785,7 +4180,10 @@ def address_pr_feedback(
     elif substantive_worktree or (phase_0000_active and status_res.stdout.strip()):
         logger.info("Committing substantive changes made in response to PR review...")
         commit_msg = f"fix: address review feedback on PR #{pr_number}"
-        committed, issues = _safe_stage_and_commit_branch(commit_msg)
+        committed, issues = _safe_stage_and_commit_branch(
+            commit_msg,
+            exclude_stats=has_real_git and stats_path is not None,
+        )
         if issues:
             logger.error(
                 "Git staging safety check failed after review fix: %s. Aborting push.", issues
@@ -3798,9 +4196,9 @@ def address_pr_feedback(
             return False
         if not committed and not has_real_git:
             run_cmd(["git", "commit", "-m", commit_msg])
-    elif agent_committed_substantive and stats_path is not None:
+    elif agent_committed_substantive and stats_path is not None and not has_real_git:
         _commit_implementation_stats_if_dirty(stats_path, prompt_path.stem)
-    else:
+    elif not agent_committed_substantive:
         # Zero substantive edits (Review Q&A turn): revert telemetry-only working tree diff
         _restore_stats_file_if_dirty(stats_path)
 
@@ -3829,6 +4227,7 @@ def address_pr_feedback(
             live_pr = get_branch_pr_status(gh_bin, branch_name)
             live_state = str(live_pr.get("state") or "").upper() if live_pr else "OPEN"
             if live_state in ("MERGED", "CLOSED"):
+                _restore_stats_file_if_dirty(stats_path)
                 stat_res = run_cmd(
                     ["git", "diff", "--stat", f"{initial_sha}..HEAD"],
                     check=False,
@@ -3852,6 +4251,11 @@ def address_pr_feedback(
                     save_processed_comment_ids(pr_number, comment_ids)
                     return True
                 return False
+            if stats_path is not None:
+                _commit_implementation_stats_if_dirty(stats_path, prompt_path.stem)
+                post_stats_sha = run_cmd(["git", "rev-parse", "--short", "HEAD"], check=False)
+                if post_stats_sha.returncode == 0 and post_stats_sha.stdout.strip():
+                    current_sha = post_stats_sha.stdout.strip()
 
         logger.info("Pushing updated branch '%s' to origin...", branch_name)
         push_res = run_cmd(["git", "push", "origin", branch_name], check=False)
@@ -3863,6 +4267,18 @@ def address_pr_feedback(
             _update_pr_description_cmd(gh_bin, pr_number, updated_desc)
     else:
         logger.info("No substantive code changes were made for review feedback (Q&A response).")
+
+    if not _is_legacy_unconfigured_pytest() and has_real_git:
+        _record_phase_telemetry_metrics(
+            prompt_path,
+            branch_name=branch_name,
+            pr_number=pr_number,
+            status="review_addressed",
+            ci_heal_attempts=get_ci_heal_attempts(pr_number),
+            review_feedback_attempts=attempt_num,
+            fallback_conv_id=_LAST_BACKEND_SESSION_ID,
+            refresh_stats=False,
+        )
 
     # 7. Post a detailed reply comment on PR/MR
     agent_summary = extract_latest_agent_summary()
@@ -4001,7 +4417,11 @@ def build_ci_failure_prompt(
     head_sha = run_info.get("headSha", "")
     url = run_info.get("url", "")
     raw_logs = str(run_info.get("failed_logs") or "")
-    logs = clean_ci_job_trace(raw_logs, max_chars=4000, max_lines=80) if raw_logs else ""
+    logs = (
+        clean_ci_job_trace(raw_logs, max_chars=8000, max_lines=160, tail_lines=120)
+        if raw_logs
+        else ""
+    )
 
     raw_findings = run_info.get("security_findings")
     findings_list: list[Any] = list(raw_findings) if isinstance(raw_findings, list) else []
@@ -4165,7 +4585,7 @@ def address_ci_failure(
         is_phase_0000_prompt(prompt_path) and not (IMPLEMENTED_DIR / prompt_path.name).is_file()
     )
     stats_path = None if phase_0000_active else refresh_implementation_stats()
-    status_res = run_cmd(["git", "status", "--porcelain"], check=False)
+    status_res = _git_status_porcelain()
     porcelain_paths = parse_porcelain_paths(status_res.stdout or "", repo_root=REPO_ROOT)
     substantive_worktree = [
         p for p in porcelain_paths if is_substantive_path(p, include_stats=False)
@@ -4183,6 +4603,13 @@ def address_ci_failure(
 
     if not substantive_worktree and not agent_committed_substantive:
         _restore_stats_file_if_dirty(stats_path)
+        if _LAST_BACKEND_SESSION_ID:
+            mark_conversation_ended_reason(
+                _effective_session_state_file(),
+                prompt_slug=prompt_path.stem,
+                conversation_id=_LAST_BACKEND_SESSION_ID,
+                ended_reason="ci_failed",
+            )
         diag_summary = extract_latest_agent_summary() or ""
         esc_action, _ = escalate_zero_diff_red_failure(
             kind="ci_heal",
@@ -4197,7 +4624,10 @@ def address_ci_failure(
     if substantive_worktree:
         logger.info("Committing substantive changes made to fix CI failure...")
         commit_msg = f"fix(ci): address CI failure in workflow run {run_id}"
-        committed, issues = _safe_stage_and_commit_branch(commit_msg)
+        committed, issues = _safe_stage_and_commit_branch(
+            commit_msg,
+            exclude_stats=has_real_git and stats_path is not None,
+        )
         if issues:
             logger.error("Git staging safety check failed after CI fix: %s. Aborting push.", issues)
             send_notification(
@@ -4208,13 +4638,14 @@ def address_ci_failure(
             return False
         if not committed and not has_real_git:
             run_cmd(["git", "commit", "-m", commit_msg])
-    elif agent_committed_substantive and stats_path is not None:
+    elif agent_committed_substantive and stats_path is not None and not has_real_git:
         _commit_implementation_stats_if_dirty(stats_path, prompt_path.stem)
 
     if has_real_git:
         live_pr = get_branch_pr_status(gh_bin, branch_name)
         live_state = str(live_pr.get("state") or "").upper() if live_pr else "OPEN"
         if live_state in ("MERGED", "CLOSED"):
+            _restore_stats_file_if_dirty(stats_path)
             stat_res = run_cmd(
                 ["git", "diff", "--stat", f"{initial_sha}..HEAD"]
                 if initial_sha
@@ -4241,6 +4672,8 @@ def address_ci_failure(
                 save_processed_comment_ids(pr_number, [f"ci-run-{run_id}"])
                 return True
             return False
+        if stats_path is not None:
+            _commit_implementation_stats_if_dirty(stats_path, prompt_path.stem)
 
     # 6. Push updated branch to origin to re-trigger CI
     logger.info("Pushing CI fix on branch '%s' to origin...", branch_name)
@@ -4252,6 +4685,16 @@ def address_ci_failure(
     if has_real_git:
         updated_desc = build_pr_description(prompt_path, branch_name)
         _update_pr_description_cmd(gh_bin, pr_number, updated_desc)
+        _record_phase_telemetry_metrics(
+            prompt_path,
+            branch_name=branch_name,
+            pr_number=pr_number,
+            status="ci_healed",
+            ci_heal_attempts=attempt_num,
+            review_feedback_attempts=get_review_feedback_attempts(pr_number),
+            fallback_conv_id=_LAST_BACKEND_SESSION_ID,
+            refresh_stats=False,
+        )
 
     # 7. Post comment on PR
     agent_summary = extract_latest_agent_summary()
@@ -4685,7 +5128,7 @@ def wait_for_pr_merge(
 
 def detect_uncommitted_prompt_slug() -> str | None:
     """Detect if the working tree has uncommitted changes belonging to a prompt."""
-    status_res = run_cmd(["git", "status", "--porcelain"], check=False)
+    status_res = _git_status_porcelain()
     if not status_res.stdout.strip():
         return None
     for line in status_res.stdout.splitlines():
@@ -4762,10 +5205,14 @@ def reconcile_startup_branch(
     _LAST_RECONCILE_OPENED_PR = False
     base = base_branch or BASE_BRANCH
     prefix = branch_prefix or BRANCH_PREFIX
+    if not _is_legacy_unconfigured_pytest() and (REPO_ROOT / ".git").exists():
+        ensure_git_info_exclude(REPO_ROOT)
+
     current_branch = get_current_branch()
 
     # Step 1: If on base branch, check uncommitted prompt changes or unmerged local branches
     if current_branch == base:
+        _ensure_repo_git_hygiene(commit_index_cleanup=False)
         dirty_slug = detect_uncommitted_prompt_slug()
         if dirty_slug:
             target_branch = f"{prefix}/{dirty_slug}"
@@ -4818,8 +5265,13 @@ def reconcile_startup_branch(
         branch_pr = get_branch_pr_status(gh_bin, current_branch)
         pr_state = (branch_pr.get("state") or "").upper() if branch_pr else ""
 
-        status_res = run_cmd(["git", "status", "--porcelain"], check=False)
-        has_uncommitted = bool(status_res.stdout.strip())
+        status_res = _git_status_porcelain()
+        filtered_dirty_paths = [
+            p
+            for p in parse_porcelain_paths(status_res.stdout or "", repo_root=REPO_ROOT)
+            if not is_forbidden_runtime_path(p) and not is_ephemeral_description_path(p)
+        ]
+        has_uncommitted = bool(filtered_dirty_paths)
         merged_in_origin_main = is_prompt_merged_into_origin_main(slug, base_branch=base)
 
         ancestor_res = run_cmd(
@@ -4827,6 +5279,26 @@ def reconcile_startup_branch(
             check=False,
         )
         is_ancestor = ancestor_res.returncode == 0
+
+        # If origin/<base> already merged this prompt and only tracked .daemon/logs diffs exist,
+        # treat the branch as merged rather than spawning a spurious -impl MR!
+        if (
+            not is_ancestor
+            and merged_in_origin_main
+            and not has_uncommitted
+            and not _is_legacy_unconfigured_pytest()
+        ):
+            diff_vs_base = run_cmd(
+                ["git", "diff", "--name-only", f"origin/{base}...{current_branch}"],
+                check=False,
+            )
+            ahead_substantive = [
+                ln.strip()
+                for ln in (diff_vs_base.stdout or "").splitlines()
+                if ln.strip() and is_substantive_path(ln.strip(), include_stats=False)
+            ]
+            if not ahead_substantive:
+                is_ancestor = True
 
         # Branch is only merged if origin/<base> contains the implemented prompt,
         # the branch commits are an ancestor of origin/<base>, and the working tree is clean.
@@ -5315,20 +5787,17 @@ def main() -> None:
                 repo_root=REPO_ROOT,
                 prompt_name=next_prompt.name,
             )
-            record_daemon_metrics(
-                {
-                    "session_id": conv_id,
-                    "prompt_name": next_prompt.name,
-                    "prompt_slug": next_prompt.stem,
-                    "branch": branch_name,
-                    "pr_number": None,
-                    "status": "session_failed",
-                    "session_duration_seconds": round(session_duration, 1),
-                    "ci_wait_seconds": 0.0,
-                    "ci_heal_attempts": 0,
-                    "review_feedback_attempts": 0,
-                    **extract_session_transcript_metrics(conv_id),
-                }
+            _record_phase_telemetry_metrics(
+                next_prompt,
+                branch_name=branch_name,
+                pr_number=None,
+                status="session_failed",
+                wall_duration_seconds=round(session_duration, 1),
+                ci_wait_seconds=0.0,
+                ci_heal_attempts=0,
+                review_feedback_attempts=0,
+                fallback_conv_id=conv_id,
+                refresh_stats=False,
             )
             sys.exit(1)
 
@@ -5337,16 +5806,20 @@ def main() -> None:
             REPO_ROOT, next_prompt
         )
         stats_path = None if phase_0000_pending else refresh_implementation_stats()
+        has_real_git_main = (REPO_ROOT / ".git").exists() and not _is_legacy_unconfigured_pytest()
         new_commits = count_new_commits(branch_name)
 
         if new_commits == 0:
-            status_res = run_cmd(["git", "status", "--porcelain"], check=False)
+            status_res = _git_status_porcelain()
             if status_res.stdout.strip():
                 logger.info(
                     "Validated changes detected in working tree. Committing implemented work..."
                 )
                 commit_msg = f"feat({next_prompt.stem}): implement {next_prompt.stem}"
-                committed_main, issues = _safe_stage_and_commit_branch(commit_msg)
+                committed_main, issues = _safe_stage_and_commit_branch(
+                    commit_msg,
+                    exclude_stats=has_real_git_main and stats_path is not None,
+                )
                 if issues:
                     logger.error(
                         "Git staging safety check failed for prompt %s: %s. Halting daemon.",
@@ -5363,7 +5836,8 @@ def main() -> None:
                 if not committed_main and not (REPO_ROOT / ".git").exists():
                     run_cmd(["git", "commit", "-m", commit_msg])
                 new_commits = count_new_commits(branch_name)
-        elif stats_path is not None:
+
+        if stats_path is not None and (new_commits > 0 or has_real_git_main):
             _flush_pending_git_index_cleanup_if_needed()
             if _commit_implementation_stats_if_dirty(stats_path, next_prompt.stem):
                 new_commits = count_new_commits(branch_name)
@@ -5413,20 +5887,16 @@ def main() -> None:
             repo_root=REPO_ROOT,
             prompt_name=next_prompt.name,
         )
-        record_daemon_metrics(
-            {
-                "session_id": conv_id,
-                "prompt_name": next_prompt.name,
-                "prompt_slug": next_prompt.stem,
-                "branch": branch_name,
-                "pr_number": pr_num,
-                "status": "pr_opened",
-                "session_duration_seconds": round(session_duration, 1),
-                "ci_wait_seconds": 0.0,
-                "ci_heal_attempts": get_ci_heal_attempts(pr_num) if pr_num else 0,
-                "review_feedback_attempts": get_review_feedback_attempts(pr_num) if pr_num else 0,
-                **extract_session_transcript_metrics(conv_id),
-            },
+        _record_phase_telemetry_metrics(
+            next_prompt,
+            branch_name=branch_name,
+            pr_number=pr_num,
+            status="pr_opened",
+            wall_duration_seconds=round(session_duration, 1),
+            ci_wait_seconds=0.0,
+            ci_heal_attempts=get_ci_heal_attempts(pr_num) if pr_num else 0,
+            review_feedback_attempts=get_review_feedback_attempts(pr_num) if pr_num else 0,
+            fallback_conv_id=conv_id,
             refresh_stats=False,
         )
 

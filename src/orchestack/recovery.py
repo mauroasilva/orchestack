@@ -30,23 +30,35 @@ _NOISY_PROGRESS_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"^(?:Pulling fs layer|Waiting|Verifying Checksum|Download complete|Pull complete"
         r"|Already exists|Downloading\s*\[|Extracting\s*\[|Digest:\s*sha256:|Status:\s*Downloaded"
+        r"|Pulling image\b|Successfully pulled image\b|Pulling docker image\b"
+        r"|Created container\b|Started container\b"
         r"|(?:Downloading|Extracting|Uploading|Fetched)\b.*\b\d{1,3}%)",
         re.IGNORECASE,
     ),
     re.compile(r"^\s*\d+%\s*\|[█▏▎▍▌▋▊▉\s#-]+\|"),
     re.compile(
         r"^(?:Running with gitlab-runner|Using Docker executor|Using docker image"
-        r"|Preparing the \"docker\"|Preparing environment|Getting source from Git repository"
-        r"|Fetching changes with git depth|Restoring cache|Saving cache"
-        r"|Uploading artifacts for|Cleaning up project directory)",
+        r"|Using Kubernetes executor|Using Kubernetes namespace|Using attach strategy"
+        r"|Using FF_[A-Z0-9_]+|Preparing the \"(?:kubernetes|docker[^\"]*|shell|custom)\""
+        r"|Waiting for pod\b|ContainersNotReady|ContainersNotInitialized|PodScheduled"
+        r"|Preparing environment|Running on runner-|Getting source from Git repository"
+        r"|Fetching changes|Initialized empty Git repository|Created fresh repository"
+        r"|Checking out [0-9a-f]{7,40} as detached HEAD|Skipping Git submodules setup"
+        r"|Executing \"step_script\" stage|Restoring cache|Saving cache"
+        r"|Uploading artifacts|Cleaning up project directory)",
         re.IGNORECASE,
     ),
     re.compile(r"^\.+$\s*"),
 )
 _ERROR_LINE_RE = re.compile(
-    r"\b(?:error|failed|failure|exception|traceback|fatal|violation|denied|vulnerability"
-    r"|critical|high|assertionerror|syntaxerror|typeerror|valueerror)\b",
+    r"(?:ERROR:|\[FAIL\]|\bFAIL\b|Traceback|AssertionError"
+    r"|\b(?:error|failed|failure|exception|fatal|violation|denied|vulnerability"
+    r"|syntaxerror|typeerror|valueerror)\b)",
     re.IGNORECASE,
+)
+_STRONG_ERROR_ANCHOR_RE = re.compile(
+    r"(?:ERROR:|\[FAIL\]|\bFAIL(?:ED|URE)?\b|Traceback \(most recent call last\)|Traceback\b"
+    r"|AssertionError|\b[A-Z][A-Za-z0-9_]*(?:Error|Exception):)"
 )
 _EXCLUSION_FINDING_RE = re.compile(
     r"(?P<severity>CRITICAL|HIGH|MEDIUM|LOW|ERROR|FAIL)\s*[:|\-\]]+\s*"
@@ -203,13 +215,41 @@ def format_preflight_sync_section(
     return "\n".join(lines)
 
 
+def _extract_salient_error_lines(lines: Sequence[str], budget: int) -> list[str]:
+    """Extract salient error/traceback blocks from `lines` up to `budget` lines."""
+    if budget <= 0 or not lines:
+        return []
+    selected_indices: set[int] = set()
+    in_traceback = False
+    for idx, ln in enumerate(lines):
+        if "Traceback" in ln:
+            in_traceback = True
+        if in_traceback:
+            selected_indices.add(idx)
+            if idx > 0 and re.match(
+                r"^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Exit)\b", ln.strip()
+            ):
+                in_traceback = False
+            continue
+        if _STRONG_ERROR_ANCHOR_RE.search(ln) or _ERROR_LINE_RE.search(ln):
+            selected_indices.add(idx)
+            if idx + 1 < len(lines) and lines[idx + 1].strip():
+                selected_indices.add(idx + 1)
+
+    ordered = [lines[i] for i in sorted(selected_indices)]
+    if len(ordered) > budget:
+        return ordered[-budget:]
+    return ordered
+
+
 def clean_ci_job_trace(
     raw_trace: str,
     *,
-    max_chars: int = 4000,
-    max_lines: int = 80,
+    max_chars: int = 8000,
+    max_lines: int = 150,
+    tail_lines: int = 120,
 ) -> str:
-    """Strip ANSI codes, runner section boilerplate, and progress noise, keeping error tail."""
+    """Strip ANSI codes, Kubernetes/Docker runner startup noise, and extract error blocks + tail."""
     if not raw_trace or not raw_trace.strip():
         return ""
 
@@ -246,13 +286,18 @@ def clean_ci_job_trace(
     while cleaned_lines and cleaned_lines[-1] == "":
         cleaned_lines.pop()
 
-    if len(cleaned_lines) > max_lines:
-        # Preserve up to 25 salient error lines from earlier in the log + tail
-        tail_count = max(20, (max_lines * 2) // 3)
+    effective_max_lines = max(max_lines, 20)
+    effective_tail = min(tail_lines, effective_max_lines)
+    if len(cleaned_lines) > effective_max_lines:
+        tail_count = max(
+            min(120, effective_max_lines - 1),
+            effective_tail
+            if effective_tail < effective_max_lines
+            else (effective_max_lines * 4) // 5,
+        )
         head_candidates = cleaned_lines[:-tail_count]
-        salient_head = [ln for ln in head_candidates if _ERROR_LINE_RE.search(ln)][
-            : (max_lines - tail_count - 1)
-        ]
+        head_budget = max(0, effective_max_lines - tail_count - 1)
+        salient_head = _extract_salient_error_lines(head_candidates, head_budget)
         tail_part = cleaned_lines[-tail_count:]
         if salient_head:
             cleaned_lines = [*salient_head, "... [boilerplate omitted] ...", *tail_part]
@@ -275,6 +320,11 @@ class SecurityFinding:
     file: str
     start_line: int | None
     message: str
+    name: str = ""
+
+    @property
+    def display_name(self) -> str:
+        return self.name or self.message
 
     @property
     def location(self) -> str:
@@ -287,6 +337,8 @@ class SecurityFinding:
             "scanner": self.scanner,
             "identifiers": list(self.identifiers),
             "severity": self.severity,
+            "name": self.display_name,
+            "location": self.location,
             "file": self.file,
             "start_line": self.start_line,
             "message": self.message,
@@ -302,14 +354,144 @@ class SecurityFinding:
             if isinstance(line_val, int) or (isinstance(line_val, str) and line_val.isdigit())
             else None
         )
+        file_val = str(raw.get("file") or "")
+        if not file_val and isinstance(raw.get("location"), str):
+            loc_str = str(raw["location"]).strip()
+            if ":" in loc_str and loc_str.rsplit(":", 1)[1].isdigit():
+                f_part, ln_part = loc_str.rsplit(":", 1)
+                file_val = f_part
+                if start_line is None:
+                    start_line = int(ln_part)
+            elif loc_str != "(repository)":
+                file_val = loc_str
+        msg_str = str(raw.get("message") or raw.get("name") or "")
+        name_str = str(raw.get("name") or msg_str)
         return cls(
             scanner=str(raw.get("scanner") or "security-scan"),
             identifiers=ids,
             severity=str(raw.get("severity") or "UNKNOWN"),
-            file=str(raw.get("file") or ""),
+            file=file_val,
             start_line=start_line,
-            message=str(raw.get("message") or ""),
+            message=msg_str,
+            name=name_str,
         )
+
+
+def parse_gitlab_vulnerability_findings(
+    payload: str | bytes | Sequence[Any] | Mapping[str, Any],
+    *,
+    default_scanner: str = "gitlab-security",
+) -> list[SecurityFinding]:
+    """Parse `/api/v4/projects/:id/pipelines/:pipeline_id/vulnerability_findings` JSON."""
+    parsed: Any
+    if isinstance(payload, (Sequence, Mapping)) and not isinstance(payload, (str, bytes)):
+        parsed = payload
+    else:
+        raw_str = (
+            payload.decode("utf-8", errors="replace")
+            if isinstance(payload, bytes)
+            else str(payload)
+        ).strip()
+        if not raw_str:
+            return []
+        try:
+            parsed = json.loads(raw_str)
+        except json.JSONDecodeError:
+            return []
+
+    items: list[Any] = []
+    if isinstance(parsed, list):
+        items = parsed
+    elif isinstance(parsed, Mapping):
+        for key in ("vulnerability_findings", "vulnerabilities", "findings"):
+            if isinstance(parsed.get(key), list):
+                items = list(parsed[key])
+                break
+
+    findings: list[SecurityFinding] = []
+    seen: set[tuple[str, str, int | None, str]] = set()
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        sc_raw = item.get("scanner")
+        if isinstance(sc_raw, Mapping):
+            scanner = str(
+                sc_raw.get("name")
+                or sc_raw.get("external_id")
+                or sc_raw.get("id")
+                or item.get("report_type")
+                or default_scanner
+            )
+        elif isinstance(sc_raw, str) and sc_raw.strip():
+            scanner = sc_raw.strip()
+        else:
+            scanner = str(item.get("report_type") or default_scanner)
+
+        ids: list[str] = []
+        raw_idents = item.get("identifiers")
+        if isinstance(raw_idents, list):
+            for ident in raw_idents:
+                if isinstance(ident, Mapping):
+                    itype = str(ident.get("external_type") or ident.get("type") or "").strip()
+                    ival = str(
+                        ident.get("external_id") or ident.get("value") or ident.get("name") or ""
+                    ).strip()
+                    if itype and ival:
+                        ids.append(f"{itype}:{ival}")
+                    elif ival:
+                        ids.append(ival)
+                elif isinstance(ident, str) and ident.strip():
+                    ids.append(ident.strip())
+
+        loc_raw = item.get("location")
+        file_p = ""
+        start_ln: int | None = None
+        if isinstance(loc_raw, Mapping):
+            dep = loc_raw.get("dependency")
+            pkg_name = (
+                str(dep.get("package", {}).get("name") or "")
+                if isinstance(dep, Mapping) and isinstance(dep.get("package"), Mapping)
+                else ""
+            )
+            file_p = str(
+                loc_raw.get("file") or loc_raw.get("path") or loc_raw.get("image") or pkg_name or ""
+            )
+            ln_raw = loc_raw.get("start_line") or loc_raw.get("line")
+            if isinstance(ln_raw, int):
+                start_ln = ln_raw
+            elif isinstance(ln_raw, str) and ln_raw.isdigit():
+                start_ln = int(ln_raw)
+        elif isinstance(loc_raw, str) and loc_raw.strip():
+            loc_s = loc_raw.strip()
+            if ":" in loc_s and loc_s.rsplit(":", 1)[1].isdigit():
+                file_p, ln_s = loc_s.rsplit(":", 1)
+                start_ln = int(ln_s)
+            else:
+                file_p = loc_s
+
+        name_txt = " ".join(
+            str(item.get("name") or item.get("title") or item.get("message") or "").split()
+        )[:180]
+        msg_txt = " ".join(str(item.get("message") or item.get("description") or name_txt).split())[
+            :260
+        ]
+        sev = str(item.get("severity") or "UNKNOWN").upper()
+        dedup_key = (scanner, file_p, start_ln, name_txt or msg_txt)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        findings.append(
+            SecurityFinding(
+                scanner=scanner,
+                identifiers=ids[:4],
+                severity=sev,
+                file=file_p,
+                start_line=start_ln,
+                message=msg_txt or name_txt,
+                name=name_txt or msg_txt,
+            )
+        )
+    return findings
 
 
 def parse_security_report_json(
@@ -561,21 +743,26 @@ def format_security_findings_section(
     findings: Sequence[SecurityFinding | Mapping[str, Any]],
     repo_root: Path | None = None,
 ) -> str:
-    """Format normalized security findings and protocol/exclusion doc guidance for heal prompts."""
+    """Format normalized security findings into a compact table + policy guidance for `ci_heal`."""
     normalized = [
         f if isinstance(f, SecurityFinding) else SecurityFinding.from_dict(f) for f in findings
     ]
     if not normalized:
         return ""
 
-    lines = ["### Structured Security & SAST Findings:"]
-    for idx, f in enumerate(normalized[:25], 1):
-        ids_str = f" [{', '.join(f.identifiers)}]" if f.identifiers else ""
+    lines = [
+        "### Structured Security & Vulnerability Findings:",
+        "| Scanner | Severity | Name | Location | Identifiers |",
+        "| :--- | :---: | :--- | :--- | :--- |",
+    ]
+    for f in normalized[:25]:
+        ids_str = ", ".join(f"`{i}`" for i in f.identifiers) if f.identifiers else "—"
+        safe_name = (f.display_name or f.message).replace("|", "\\|")
         lines.append(
-            f"{idx}. **[{f.severity}]** `{f.scanner}`{ids_str} at `{f.location}` — {f.message}"
+            f"| `{f.scanner}` | **{f.severity}** | {safe_name} | `{f.location}` | {ids_str} |"
         )
     if len(normalized) > 25:
-        lines.append(f"... and {len(normalized) - 25} additional finding(s).")
+        lines.append(f"\n... and {len(normalized) - 25} additional finding(s).")
 
     doc_refs = ["`docs/PROTOCOL.md`"]
     if repo_root is not None:
@@ -597,7 +784,8 @@ def format_security_findings_section(
         "\n> **Security Policy Reminder:** Consult "
         + ", ".join(doc_refs)
         + " before adding or modifying any scanner exclusions or suppressions; prefer fixing the "
-        "underlying IaC/code issue whenever feasible."
+        "underlying IaC/code issue whenever feasible. Do NOT scrape job logs or "
+        "`/vulnerability_findings` via `glab api` — findings above were already extracted."
     )
     return "\n".join(lines)
 
@@ -610,6 +798,61 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     budget = max(0, max_bytes - len(suffix.encode("utf-8")))
     clipped = encoded[:budget].decode("utf-8", errors="ignore").rstrip()
     return clipped + suffix
+
+
+def _truncate_preserving_tail_utf8(text: str, max_bytes: int) -> str:
+    """Truncate `text` to `max_bytes` while preserving both opening context and the failure tail."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    marker = "\n... [middle output omitted] ...\n"
+    marker_bytes = marker.encode("utf-8")
+    if max_bytes <= len(marker_bytes) + 128:
+        return _truncate_utf8(text, max_bytes)
+    usable = max_bytes - len(marker_bytes)
+    head_budget = max(96, usable // 3)
+    tail_budget = max(128, usable - head_budget)
+    head_str = encoded[:head_budget].decode("utf-8", errors="ignore").rstrip()
+    tail_str = encoded[-tail_budget:].decode("utf-8", errors="ignore").lstrip()
+    return head_str + marker + tail_str
+
+
+def _is_stale_description_text(
+    desc_text: str,
+    *,
+    repo_root: Path,
+    desc_rel: str,
+    base_branch: str,
+    prompt_num: str | None,
+    prompt_slug: str,
+    has_git: bool,
+    runner: RunCmdFn,
+) -> bool:
+    """Return `True` if `desc_text` matches `origin/<base_branch>` HEAD or names a prior phase."""
+    stripped = desc_text.strip()
+    if not stripped:
+        return True
+
+    if has_git:
+        for ref in (f"origin/{base_branch}:{desc_rel}", f"{base_branch}:{desc_rel}"):
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                res = runner(["git", "show", ref], cwd=repo_root, check=False)
+                if res.returncode == 0 and res.stdout and res.stdout.strip() == stripped:
+                    return True
+
+    if prompt_num:
+        referenced_nums = set(
+            re.findall(
+                r"(?:prompts/(?:queued|implemented)/|\bPhase\s+|\bPrompt\s+|`)(\d{4})\b",
+                stripped,
+                re.IGNORECASE,
+            )
+        )
+        referenced_nums.update(re.findall(r"\b(\d{4})-[a-z0-9][a-z0-9-]{2,}\b", stripped))
+        if referenced_nums and prompt_num not in referenced_nums and prompt_slug not in stripped:
+            return True
+
+    return False
 
 
 def extract_markdown_summary_block(markdown_text: str, *, max_chars: int = 800) -> str:
@@ -643,19 +886,34 @@ def build_repair_context_pack(
     """Build a deterministic, compact (`<= 4-6 KB`) Repair Context Pack for fresh fix sessions."""
     runner = run_cmd_fn or _default_run_cmd
     slug = prompt_path.stem
+    m_pnum = re.match(r"^(\d{4})", prompt_path.name)
+    prompt_num = m_pnum.group(1) if m_pnum else None
+    has_git = (repo_root / ".git").exists() or run_cmd_fn is not None
     try:
         rel_prompt = str(prompt_path.resolve().relative_to(repo_root.resolve()))
     except Exception:
         rel_prompt = f"prompts/implemented/{prompt_path.name}"
 
-    # 1. PR / MR description summary
+    # 1. PR / MR description summary (excluding stale descriptions from prior phases)
     desc_summary = ""
     for desc_rel in ("docs/MR_DESCRIPTION.md", "docs/PR_DESCRIPTION.md"):
         cand = repo_root / desc_rel
         if cand.is_file():
             try:
+                raw_desc = cand.read_text(encoding="utf-8", errors="replace")
+                if _is_stale_description_text(
+                    raw_desc,
+                    repo_root=repo_root,
+                    desc_rel=desc_rel,
+                    base_branch=base_branch,
+                    prompt_num=prompt_num,
+                    prompt_slug=slug,
+                    has_git=has_git,
+                    runner=runner,
+                ):
+                    continue
                 desc_summary = extract_markdown_summary_block(
-                    cand.read_text(encoding="utf-8", errors="replace"),
+                    raw_desc,
                     max_chars=550,
                 )
                 if desc_summary:
@@ -673,13 +931,17 @@ def build_repair_context_pack(
                 max_chars=550,
             )
 
-    # 3. Git state (`status --short`, `log --oneline`, `diff --stat`)
+    # 3. Git state (`status --short -- . ':!.daemon' ':!logs'`, `log --oneline`, `diff --stat`)
     git_status = ""
     git_log = ""
     git_diff_stat = ""
-    if (repo_root / ".git").exists() or run_cmd_fn is not None:
+    if has_git:
         try:
-            st_res = runner(["git", "status", "--short"], cwd=repo_root, check=False)
+            st_res = runner(
+                ["git", "status", "--short", "--", ".", ":!.daemon", ":!logs"],
+                cwd=repo_root,
+                check=False,
+            )
             if st_res.returncode == 0 and st_res.stdout.strip():
                 git_status = _truncate_utf8(st_res.stdout.strip(), 350)
 
@@ -760,6 +1022,13 @@ def build_repair_context_pack(
         prefix_bytes = len(prefix_text.encode("utf-8"))
 
     payload_budget = max(256, max_bytes - prefix_bytes)
+    if kind in ("ci_heal", "dod_retry"):
+        trimmed_payload = _truncate_preserving_tail_utf8(
+            failure_or_review_payload.strip(),
+            payload_budget,
+        )
+        combined = prefix_text + trimmed_payload
+        return _truncate_preserving_tail_utf8(combined, max_bytes)
     trimmed_payload = _truncate_utf8(failure_or_review_payload.strip(), payload_budget)
     combined = prefix_text + trimmed_payload
     return _truncate_utf8(combined, max_bytes)

@@ -16,7 +16,7 @@ import sqlite3
 import subprocess
 import time
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -78,39 +78,206 @@ NETWORK_AND_TRANSIENT_PATTERNS: list[tuple[str, str]] = [
 ]
 
 
+def discover_companion_repos(repo_root: Path) -> list[Path]:
+    """Detect sibling/companion repositories under the parent workspace referenced in repo docs."""
+    try:
+        resolved_root = repo_root.resolve()
+    except OSError:
+        return []
+    ws_parent = resolved_root.parent
+    if str(ws_parent) in {
+        "",
+        "/",
+        "/tmp",
+        "/private/tmp",
+        "/Users",
+        "/home",
+        "/var",
+        "/private/var",
+    }:
+        return []
+    if not ws_parent.is_dir():
+        return []
+
+    doc_candidates: list[Path] = [
+        resolved_root / "docs" / "BRIEF.md",
+        resolved_root / "docs" / "PLAN.md",
+        resolved_root / "docs" / "PROTOCOL.md",
+        resolved_root / "AGENTS.md",
+        resolved_root / "CLAUDE.md",
+        resolved_root / ".orchestack.toml",
+    ]
+    queued_dir = resolved_root / "prompts" / "queued"
+    if queued_dir.is_dir():
+        with contextlib.suppress(OSError):
+            doc_candidates.extend(sorted(queued_dir.glob("*.md"))[:5])
+
+    chunks: list[str] = []
+    for doc_path in doc_candidates:
+        if doc_path.is_file():
+            with contextlib.suppress(OSError):
+                chunks.append(doc_path.read_text(encoding="utf-8", errors="ignore")[:32768])
+    combined_text = "\n".join(chunks)
+
+    generic_parent_names = {
+        "code",
+        "repos",
+        "repositories",
+        "projects",
+        "src",
+        "git",
+        "github",
+        "gitlab",
+        "dev",
+    }
+    sibling_git_dirs: list[Path] = []
+    discovered: list[Path] = []
+    with contextlib.suppress(OSError):
+        for child in sorted(ws_parent.iterdir()):
+            if (
+                not child.is_dir()
+                or child.name.startswith(".")
+                or child.name == "Library"
+                or child.resolve() == resolved_root
+            ):
+                continue
+            resolved_child = child.resolve()
+            has_git = (resolved_child / ".git").exists()
+            if has_git:
+                sibling_git_dirs.append(resolved_child)
+            if not combined_text:
+                continue
+            patterns = [
+                str(child),
+                str(resolved_child),
+                f"../{child.name}",
+            ]
+            if has_git:
+                patterns.extend([f"/{child.name}/", f"`{child.name}`"])
+            if any(pat in combined_text for pat in patterns) and resolved_child not in discovered:
+                discovered.append(resolved_child)
+
+    if (
+        not discovered
+        and 1 <= len(sibling_git_dirs) <= 3
+        and ws_parent.name.lower() not in generic_parent_names
+        and not ws_parent.name.startswith("pytest-")
+    ):
+        discovered.extend(sibling_git_dirs)
+    return discovered
+
+
+def resolve_companion_or_git_repo_root(
+    target_path: str | Path,
+    repo_root: Path | None = None,
+    companion_repos: Sequence[Path] = (),
+) -> Path | None:
+    """Resolve enclosing Git repo root or sibling workspace repository root for `target_path`."""
+    raw_str = str(target_path).strip().strip("\"'").rstrip("/")
+    if not raw_str.startswith("/"):
+        return None
+    if any(marker in raw_str for marker in _SCRATCH_MARKERS) or _UUID_RE.search(raw_str):
+        return None
+
+    target_obj = Path(raw_str)
+    resolved_target = target_obj
+    with contextlib.suppress(OSError):
+        resolved_target = target_obj.resolve()
+
+    repo_paths = normalize_repo_paths(repo_root) if repo_root is not None else set()
+
+    # 1. Explicit configured companion_repos match
+    for comp in companion_repos:
+        with contextlib.suppress(OSError):
+            comp_res = comp.resolve()
+            comp_variants = {str(comp).rstrip("/"), str(comp_res).rstrip("/")}
+            for cand_str in {raw_str, str(resolved_target).rstrip("/")}:
+                if any(cand_str == cv or cand_str.startswith(f"{cv}/") for cv in comp_variants):
+                    return comp_res
+
+    # 2. Walk upward for an enclosing `.git` directory/file
+    stop_dirs = {"", "/", "/tmp", "/private/tmp", "/Users", "/home", "/var", "/private/var"}
+    for probe_base in (target_obj, resolved_target):
+        cur = probe_base
+        while str(cur) not in stop_dirs and cur.parent != cur:
+            with contextlib.suppress(OSError):
+                if (cur / ".git").exists():
+                    if str(cur).rstrip("/") in repo_paths:
+                        return repo_root.resolve() if repo_root is not None else cur
+                    return cur
+            cur = cur.parent
+
+    # 3. Sibling repository directory sharing `repo_root.parent`
+    if repo_root is not None:
+        parent_candidates: list[Path] = [repo_root.parent]
+        with contextlib.suppress(OSError):
+            res_parent = repo_root.resolve().parent
+            if res_parent not in parent_candidates:
+                parent_candidates.append(res_parent)
+        for ws_parent in parent_candidates:
+            ws_str = str(ws_parent).rstrip("/")
+            if ws_str in stop_dirs:
+                continue
+            for cand_str in (raw_str, str(resolved_target).rstrip("/")):
+                if cand_str.startswith(f"{ws_str}/"):
+                    rel_after = cand_str[len(ws_str) + 1 :]
+                    top_seg = rel_after.split("/", 1)[0]
+                    if top_seg and not top_seg.startswith(".") and top_seg != "Library":
+                        sib_root = ws_parent / top_seg
+                        if str(sib_root).rstrip("/") not in repo_paths:
+                            return sib_root
+
+    return None
+
+
 def build_safe_baseline_allow(
     repo_root: Path,
     alt_repo_root: Path | None = ALT_REPO_ROOT,
+    *,
+    companion_repos: Sequence[Path] = (),
+    check_cmd: str = "make check",
 ) -> list[str]:
-    """Build granular, least-privilege baseline allowlist rules scoped to `repo_root`."""
-    rules = [
-        f"write_file({repo_root})",
-        f"write_file({repo_root}/)",
-        f"write_file({repo_root.resolve()})",
-        f"write_file({repo_root.resolve()}/)",
-    ]
-    if alt_repo_root is not None:
-        rules.extend(
-            [
-                f"write_file({alt_repo_root})",
-                f"write_file({alt_repo_root}/)",
-            ]
-        )
-    rules.extend(
-        [
-            f"write_file({repo_root}/.git)",
-            f"write_file({repo_root}/.git/)",
-            f"write_file({repo_root.resolve()}/.git)",
-            f"write_file({repo_root.resolve()}/.git/)",
-        ]
+    """Build granular, least-privilege baseline allowlist rules scoped to `repo_root` (`t=0`)."""
+    resolved_root = repo_root.resolve()
+    root_variants = list(
+        dict.fromkeys([str(repo_root).rstrip("/"), str(resolved_root).rstrip("/")])
     )
+
+    rules: list[str] = []
+    for rv in root_variants:
+        for perm_cat in ("read_file", "write_file", "edit_file"):
+            for candidate in (f"{perm_cat}({rv})", f"{perm_cat}({rv}/)"):
+                if candidate not in rules:
+                    rules.append(candidate)
+
     if alt_repo_root is not None:
-        rules.extend(
-            [
-                f"write_file({alt_repo_root}/.git)",
-                f"write_file({alt_repo_root}/.git/)",
-            ]
-        )
+        alt_str = str(alt_repo_root).rstrip("/")
+        for perm_cat in ("read_file", "write_file", "edit_file"):
+            for candidate in (f"{perm_cat}({alt_str})", f"{perm_cat}({alt_str}/)"):
+                if candidate not in rules:
+                    rules.append(candidate)
+
+    for rv in root_variants:
+        for candidate in (f"write_file({rv}/.git)", f"write_file({rv}/.git/)"):
+            if candidate not in rules:
+                rules.append(candidate)
+
+    if alt_repo_root is not None:
+        alt_str = str(alt_repo_root).rstrip("/")
+        for candidate in (f"write_file({alt_str}/.git)", f"write_file({alt_str}/.git/)"):
+            if candidate not in rules:
+                rules.append(candidate)
+
+    all_companions: list[Path] = list(companion_repos)
+    for detected in discover_companion_repos(repo_root):
+        if detected not in all_companions:
+            all_companions.append(detected)
+    for comp in all_companions:
+        for cv in dict.fromkeys([str(comp).rstrip("/"), str(comp.resolve()).rstrip("/")]):
+            for candidate in (f"read_file({cv})", f"read_file({cv}/)"):
+                if candidate not in rules:
+                    rules.append(candidate)
+
     rules.extend(
         [
             "command(git)",
@@ -119,6 +286,13 @@ def build_safe_baseline_allow(
             "command(uv *)",
             "command(make)",
             "command(make *)",
+            "command(make check)",
+            "command(.terraform.bin/terraform)",
+            "command(.terraform.bin/terraform *)",
+            "command(./.terraform.bin/terraform)",
+            "command(./.terraform.bin/terraform *)",
+            f"command({resolved_root}/.terraform.bin/terraform)",
+            f"command({resolved_root}/.terraform.bin/terraform *)",
             "command(bth)",
             "command(bth *)",
             "command(grep)",
@@ -127,6 +301,12 @@ def build_safe_baseline_allow(
             "unsandboxed(uv *)",
         ]
     )
+    if check_cmd and check_cmd.strip() and check_cmd.strip() != "true":
+        clean_check_pref = extract_clean_command_prefix(check_cmd.strip())
+        if clean_check_pref:
+            for chk_rule in (f"command({clean_check_pref})", f"command({clean_check_pref} *)"):
+                if chk_rule not in rules:
+                    rules.append(chk_rule)
     return rules
 
 
@@ -1256,19 +1436,64 @@ def extract_session_transcript_metrics(
 
                 total_steps += 1
 
-                usage = data.get("usage") or data.get("token_usage") or {}
-                if isinstance(usage, dict) and (
-                    usage.get("prompt_tokens") or usage.get("input_tokens")
+                usage = (
+                    data.get("billed_usage")
+                    or data.get("usage")
+                    or data.get("token_usage")
+                    or data.get("model_usage")
+                    or data.get("usage_metadata")
+                    or data.get("usageMetadata")
+                )
+                usage_map: Mapping[str, Any] | None = None
+                if isinstance(usage, Mapping) and (
+                    usage.get("prompt_tokens")
+                    or usage.get("input_tokens")
+                    or usage.get("cache_read_tokens")
+                    or usage.get("cached_input_tokens")
+                    or usage.get("promptTokenCount")
                 ):
-                    in_t = usage.get("prompt_tokens") or usage.get("input_tokens") or 0
-                    out_t = (
-                        usage.get("completion_tokens")
-                        or usage.get("output_tokens")
-                        or usage.get("candidates_token_count")
+                    usage_map = usage
+                elif (
+                    data.get("prompt_tokens")
+                    or data.get("input_tokens")
+                    or data.get("cache_read_tokens")
+                    or data.get("cached_input_tokens")
+                ):
+                    usage_map = data
+
+                if usage_map is not None:
+                    in_t = int(
+                        usage_map.get("input_tokens")
+                        or usage_map.get("prompt_tokens")
+                        or usage_map.get("promptTokenCount")
                         or 0
                     )
-                    input_tokens += int(in_t)
-                    output_tokens += int(out_t)
+                    cw_t = int(
+                        usage_map.get("cache_write_tokens")
+                        or usage_map.get("cache_creation_input_tokens")
+                        or 0
+                    )
+                    cr_t = int(
+                        usage_map.get("cache_read_tokens")
+                        or usage_map.get("cached_input_tokens")
+                        or usage_map.get("cache_read_input_tokens")
+                        or usage_map.get("cached_content_token_count")
+                        or usage_map.get("cachedContentTokenCount")
+                        or 0
+                    )
+                    out_t = int(
+                        usage_map.get("completion_tokens")
+                        or usage_map.get("output_tokens")
+                        or usage_map.get("candidates_token_count")
+                        or usage_map.get("candidatesTokenCount")
+                        or 0
+                    )
+                    input_tokens += in_t + cw_t + cr_t
+                    output_tokens += out_t
+                    metrics["input_tokens"] = metrics.get("input_tokens", 0) + in_t
+                    metrics["cache_write_tokens"] = metrics.get("cache_write_tokens", 0) + cw_t
+                    metrics["cache_read_tokens"] = metrics.get("cache_read_tokens", 0) + cr_t
+                    metrics["output_tokens"] = metrics.get("output_tokens", 0) + out_t
                 else:
                     step_type = data.get("type", "")
                     content = str(data.get("content") or "")
@@ -1286,7 +1511,15 @@ def extract_session_transcript_metrics(
                     args = fn.get("arguments") or tc.get("args") or ""
                     input_tokens += len(str(args)) // 4
 
-        est_cost = (input_tokens * 1.25 + output_tokens * 5.0) / 1_000_000.0
+        if "input_tokens" in metrics:
+            est_cost = (
+                int(metrics.get("input_tokens", 0)) * 1.25
+                + int(metrics.get("cache_write_tokens", 0)) * 1.25
+                + int(metrics.get("cache_read_tokens", 0)) * 0.3125
+                + int(metrics.get("output_tokens", 0)) * 5.0
+            ) / 1_000_000.0
+        else:
+            est_cost = (input_tokens * 1.25 + output_tokens * 5.0) / 1_000_000.0
 
         metrics["total_steps"] = total_steps
         metrics["input_tokens_estimate"] = input_tokens
@@ -1406,10 +1639,18 @@ def extract_conversation_turn_metrics(
                     if parsed_ts is not None:
                         timestamps.append(parsed_ts)
 
-                raw_usage = data.get("usage") or data.get("token_usage")
+                raw_usage = (
+                    data.get("billed_usage")
+                    or data.get("usage")
+                    or data.get("token_usage")
+                    or data.get("model_usage")
+                    or data.get("usage_metadata")
+                    or data.get("usageMetadata")
+                )
                 usage_src: Mapping[str, Any] | None = None
                 if isinstance(raw_usage, Mapping) and any(
-                    raw_usage.get(k) is not None for k in usage_keys
+                    raw_usage.get(k) is not None
+                    for k in (*usage_keys, "promptTokenCount", "cachedContentTokenCount")
                 ):
                     usage_src = raw_usage
                 elif any(data.get(k) is not None for k in usage_keys):
@@ -1417,7 +1658,12 @@ def extract_conversation_turn_metrics(
 
                 if usage_src is not None:
                     has_explicit_usage = True
-                    in_t = int(usage_src.get("prompt_tokens") or usage_src.get("input_tokens") or 0)
+                    in_t = int(
+                        usage_src.get("input_tokens")
+                        or usage_src.get("prompt_tokens")
+                        or usage_src.get("promptTokenCount")
+                        or 0
+                    )
                     cw_t = int(
                         usage_src.get("cache_write_tokens")
                         or usage_src.get("cache_creation_input_tokens")
@@ -1428,12 +1674,19 @@ def extract_conversation_turn_metrics(
                         or usage_src.get("cached_input_tokens")
                         or usage_src.get("cache_read_input_tokens")
                         or usage_src.get("cached_content_token_count")
+                        or usage_src.get("cachedContentTokenCount")
                         or 0
                     )
                     out_t = int(
                         usage_src.get("completion_tokens")
                         or usage_src.get("output_tokens")
                         or usage_src.get("candidates_token_count")
+                        or usage_src.get("candidatesTokenCount")
+                        or 0
+                    ) + int(
+                        usage_src.get("thinking_tokens")
+                        or usage_src.get("thoughts_token_count")
+                        or usage_src.get("thoughtsTokenCount")
                         or 0
                     )
                     billed_in += in_t
@@ -1706,6 +1959,82 @@ def check_recent_transcript_denial(
     return None
 
 
+def is_jetski_permission_denial(full_output: str) -> bool:
+    """Return `True` if `full_output` contains a headless `jetski` or sandbox permission denial."""
+    if not full_output:
+        return False
+    lowered = full_output.lower()
+    if (
+        "jetski: no output produced" in lowered
+        or "headless mode cannot prompt for" in lowered
+        or "permission check failed" in lowered
+        or "user denied permission" in lowered
+        or "auto-denied" in lowered
+    ):
+        return True
+    return bool("jetski:" in lowered and "permission" in lowered)
+
+
+def _normalize_mcp_target(raw_target: str | None) -> str | None:
+    """Normalize an MCP tool identifier into `<server_name>/<tool_name>` or `<server_name>/*`."""
+    if not raw_target:
+        return None
+    cleaned = raw_target.strip().strip("\"'")
+    if cleaned.startswith("mcp(") and cleaned.endswith(")"):
+        cleaned = cleaned[4:-1].strip().strip("\"'")
+    if cleaned.startswith("mcp:"):
+        cleaned = cleaned[4:].strip()
+    if cleaned.startswith("mcp__"):
+        parts = [p for p in cleaned.split("__") if p]
+        if len(parts) >= 3:
+            cleaned = f"{parts[1]}/{'__'.join(parts[2:])}"
+        elif len(parts) == 2:
+            cleaned = f"{parts[1]}/*"
+    return cleaned or None
+
+
+def _extract_tool_call_name_and_args(tc: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Extract normalized `(tool_name, args_dict)` across `tc` and `tc['function']` schemas."""
+    fn_raw = tc.get("function")
+    fn_map: Mapping[str, Any] = fn_raw if isinstance(fn_raw, Mapping) else {}
+    name = str(fn_map.get("name") or tc.get("name") or "").strip()
+    raw_args: Any = fn_map.get("arguments") if "arguments" in fn_map else tc.get("args")
+    if isinstance(raw_args, str):
+        with contextlib.suppress(Exception):
+            raw_args = json.loads(raw_args)
+    args_dict = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+    return name, args_dict
+
+
+def _extract_mcp_target_from_tool_call(name: str, args: Mapping[str, Any]) -> str | None:
+    """Extract `<server_name>/<tool_name>` from an MCP tool invocation dict."""
+    srv = str(args.get("ServerName") or args.get("server_name") or args.get("server") or "").strip()
+    tname = str(args.get("ToolName") or args.get("tool_name") or args.get("tool") or "").strip()
+    if name == "call_mcp_tool" or srv:
+        if srv and tname:
+            return f"{srv}/{tname}"
+        if srv:
+            return f"{srv}/*"
+    if name in ("list_resources", "read_resource") and srv:
+        return f"{srv}/{name}"
+    if "/" in name and not name.startswith("/"):
+        return _normalize_mcp_target(name)
+    if name.startswith("mcp__"):
+        return _normalize_mcp_target(name)
+    if name.startswith("mcp_"):
+        rest = name[4:].strip("_")
+        if rest:
+            if "/" in rest:
+                return _normalize_mcp_target(rest)
+            parts = [p for p in rest.split("_") if p]
+            if len(parts) >= 2:
+                hyphen_indices = [idx for idx, seg in enumerate(parts[:-1]) if "-" in seg]
+                split_idx = (hyphen_indices[-1] + 1) if hyphen_indices else 1
+                return f"{'_'.join(parts[:split_idx])}/{'_'.join(parts[split_idx:])}"
+            return rest
+    return None
+
+
 def extract_denied_permission(
     full_output: str,
     perm_hint: str | None = None,
@@ -1722,20 +2051,47 @@ def extract_denied_permission(
     resolved_log_file = CLI_LOG_FILE if cli_log_file is None else cli_log_file
 
     perm_kind = "command"
-    if perm_hint:
-        if perm_hint in ("ReadUrlContent", "read_url_content", "read_url"):
-            perm_kind = "read_url"
-        else:
-            perm_kind = perm_hint
     target: str | None = None
+    if perm_hint:
+        clean_hint = perm_hint.strip()
+        if clean_hint in ("ReadUrlContent", "read_url_content", "read_url"):
+            perm_kind = "read_url"
+        elif clean_hint == "call_mcp_tool" or clean_hint.startswith(("mcp:", "mcp__")):
+            perm_kind = "mcp"
+            if clean_hint != "call_mcp_tool":
+                target = _normalize_mcp_target(clean_hint)
+        elif "/" in clean_hint and not clean_hint.startswith(("/", ".")):
+            perm_kind = "mcp"
+            target = _normalize_mcp_target(clean_hint)
+        else:
+            perm_kind = clean_hint
 
     # 1. Parse jetski output or explicit permission denial directly from session output
     m_jetski = re.search(
-        r'a tool required the "([^"]+)" permission that headless mode cannot prompt for',
+        r'a tool required the "([^"]+)" permission'
+        r'(?:\s*\(([^)\n]+)\)|\s+(?:for(?:\s+\w+)?|to\s+\w+|on)\s+"([^"]+)")?',
         full_output,
     )
     if m_jetski:
         perm_kind = m_jetski.group(1).strip()
+        inline_target = (m_jetski.group(2) or m_jetski.group(3) or "").strip().strip("\"'")
+        if inline_target:
+            target = _normalize_mcp_target(inline_target) if perm_kind == "mcp" else inline_target
+
+    if perm_kind == "mcp" and target is None:
+        m_mcp_explicit = re.search(
+            r'(?:mcp\(([^)\n]+)\)|(?:tool|target|resource)\s*[:=]?\s*"([A-Za-z0-9_.-]+/[A-Za-z0-9_.*-]+)"'
+            r"|\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\b)",
+            full_output,
+        )
+        if m_mcp_explicit:
+            cand_mcp = (
+                m_mcp_explicit.group(1) or m_mcp_explicit.group(2) or m_mcp_explicit.group(3) or ""
+            ).strip()
+            if cand_mcp and not cand_mcp.startswith(
+                ("http", "prompts/", "docs/", "src/", "tests/")
+            ):
+                target = _normalize_mcp_target(cand_mcp)
 
     m_fail = re.search(
         r'permission check failed for (\w+)\s+("(?:[^"\\]|\\.)*")',
@@ -1749,6 +2105,8 @@ def extract_denied_permission(
             target = json.loads(raw_target)
         except Exception:
             target = raw_target.strip('"')
+        if perm_kind == "mcp":
+            target = _normalize_mcp_target(target)
         return perm_kind, target
 
     m_cmd = re.search(
@@ -1824,7 +2182,10 @@ def extract_denied_permission(
 
                         denial = parse_denial_from_step(data)
                         if denial is not None:
-                            return denial
+                            d_kind, d_target = denial
+                            if d_kind == "mcp":
+                                d_target = _normalize_mcp_target(d_target)
+                            return d_kind, d_target
 
                     # If no explicit error string found, search for the most recent tool call
                     for line in reversed(lines):
@@ -1845,20 +2206,41 @@ def extract_denied_permission(
 
                         tool_calls = list(data.get("tool_calls") or [])
                         step_update = data.get("step_update", {})
-                        if step_update.get("tool_name"):
+                        if isinstance(step_update, Mapping) and step_update.get("tool_name"):
+                            tool_info = step_update.get("tool_info")
+                            params = (
+                                tool_info.get("parameters", {})
+                                if isinstance(tool_info, Mapping)
+                                else {}
+                            )
                             tool_calls.append(
                                 {
                                     "name": step_update.get("tool_name"),
-                                    "args": step_update.get("tool_info", {}).get("parameters", {}),
+                                    "args": params,
                                 }
                             )
 
                         for tc in reversed(tool_calls):
-                            name = tc.get("name", "")
-                            args = tc.get("args", {})
-                            if perm_kind == "write_file" and name in (
+                            if not isinstance(tc, Mapping):
+                                continue
+                            name, args = _extract_tool_call_name_and_args(tc)
+                            if (
+                                perm_kind == "mcp"
+                                or name
+                                in (
+                                    "call_mcp_tool",
+                                    "list_resources",
+                                    "read_resource",
+                                )
+                                or name.startswith("mcp__")
+                            ):
+                                mcp_target = _extract_mcp_target_from_tool_call(name, args)
+                                if mcp_target:
+                                    return "mcp", mcp_target
+                            if perm_kind in ("write_file", "edit_file") and name in (
                                 "write_to_file",
                                 "replace_file_content",
+                                "multi_replace_file_content",
                                 "write_file",
                                 "edit_file",
                             ):
@@ -1894,7 +2276,7 @@ def extract_denied_permission(
                                         target = raw_str
                                     return "read_file", target
                             elif perm_kind in ("command", "unsandboxed") and name == "run_command":
-                                raw_target = args.get("CommandLine")
+                                raw_target = args.get("CommandLine") or args.get("command")
                                 if raw_target:
                                     raw_str = str(raw_target).strip()
                                     if raw_str.startswith('"') and raw_str.endswith('"'):
@@ -1936,10 +2318,26 @@ def extract_denied_permission(
                     tool_name = m_soft.group(1).strip()
                     if tool_name in ("ReadUrlContent", "read_url_content", "read_url"):
                         return "read_url", target
+                    if (
+                        perm_kind == "mcp"
+                        or tool_name == "call_mcp_tool"
+                        or tool_name.startswith(("mcp:", "mcp__"))
+                        or ("/" in tool_name and not tool_name.startswith(("/", ".")))
+                    ):
+                        mcp_t = (
+                            target
+                            if tool_name in ("mcp", "call_mcp_tool")
+                            else _normalize_mcp_target(tool_name)
+                        )
+                        return "mcp", mcp_t
                     return tool_name, target
                 m = re.search(r"([a-zA-Z0-9_]+)\(([^)]+)\)", line)
                 if m:
-                    return m.group(1).strip(), m.group(2).strip()
+                    cand_kind = m.group(1).strip()
+                    cand_target = m.group(2).strip()
+                    if perm_kind == "mcp" and cand_kind != "mcp":
+                        continue
+                    return cand_kind, cand_target
         except Exception:
             pass
 
@@ -2072,6 +2470,9 @@ def _is_one_off_command_target(inner: str) -> bool:
         return True
     if _FORGE_NUMERIC_ID_RE.search(inner):
         return True
+    stripped_star = inner[:-2].strip() if inner.endswith(" *") else inner.strip()
+    if " " not in stripped_star:
+        return False
     return len(inner) > 96
 
 
@@ -2132,12 +2533,34 @@ def extract_clean_command_prefix(command: str) -> str:
     return " ".join(prefix_parts)
 
 
+def _path_matches_allowed_roots(path_str: str, allowed_roots: Sequence[Path | str]) -> bool:
+    """Return `True` if `path_str` lies at or beneath any path in `allowed_roots`."""
+    if not allowed_roots:
+        return False
+    cleaned = path_str.strip().strip("\"'").rstrip("/")
+    if not cleaned.startswith("/"):
+        return False
+    probe_set = {cleaned}
+    with contextlib.suppress(OSError):
+        probe_set.add(str(Path(cleaned).resolve()).rstrip("/"))
+    root_strs: set[str] = set()
+    for r in allowed_roots:
+        r_str = str(r).strip().rstrip("/")
+        if r_str:
+            root_strs.add(r_str)
+            with contextlib.suppress(OSError):
+                root_strs.add(str(Path(r_str).resolve()).rstrip("/"))
+    return any(c == rs or c.startswith(f"{rs}/") for c in probe_set for rs in root_strs)
+
+
 def sanitize_agy_allow_rule(
     rule: str,
     repo_root: Path | None = None,
     *,
     isolate_repo: bool = True,
     rewrite_tainted_commands: bool = True,
+    extra_read_roots: Sequence[Path | str] = (),
+    allow_companion_read: bool = False,
 ) -> list[str]:
     """Validate and normalize an Antigravity `permissions.allow` rule into prefix-matchable form.
 
@@ -2148,8 +2571,13 @@ def sanitize_agy_allow_rule(
     if not cleaned or cleaned in {
         "command(*)",
         "write_file(*)",
+        "edit_file(*)",
         "unsandboxed(*)",
+        "mcp(*)",
         "command(read_file(*))",
+        "command(write_file(*))",
+        "command(edit_file(*))",
+        "command(mcp(*))",
     }:
         return []
 
@@ -2161,7 +2589,7 @@ def sanitize_agy_allow_rule(
     if not inner:
         return []
 
-    if kind == "write_file":
+    if kind in ("write_file", "edit_file"):
         if not inner.startswith("/") or "/*" in inner or inner == "*":
             return []
         if _UUID_RE.search(inner) or any(marker in inner for marker in _SCRATCH_MARKERS):
@@ -2171,20 +2599,32 @@ def sanitize_agy_allow_rule(
             norm_inner = inner.rstrip("/")
             if not any(norm_inner == rp or norm_inner.startswith(f"{rp}/") for rp in repo_paths):
                 return []
-        return [f"write_file({inner})"]
+        return [f"{kind}({inner})"]
 
     if kind == "read_file":
         if _UUID_RE.search(inner) or any(marker in inner for marker in _SCRATCH_MARKERS):
             return []
         if inner == "*":
             return [] if isolate_repo else ["read_file(*)"]
-        if (
-            isolate_repo
-            and repo_root is not None
-            and _path_belongs_to_foreign_repo(inner, repo_root)
-        ):
-            return []
+        if isolate_repo and repo_root is not None:
+            if _path_matches_allowed_roots(inner, extra_read_roots):
+                return [f"read_file({inner})"]
+            if (
+                allow_companion_read
+                and resolve_companion_or_git_repo_root(inner, repo_root) is not None
+            ):
+                return [f"read_file({inner})"]
+            if _path_belongs_to_foreign_repo(inner, repo_root):
+                return []
         return [f"read_file({inner})"]
+
+    if kind == "mcp":
+        if _UUID_RE.search(inner) or "\n" in inner or "\r" in inner:
+            return []
+        norm_mcp = _normalize_mcp_target(inner)
+        if not norm_mcp or (norm_mcp == "*" and isolate_repo):
+            return []
+        return [f"mcp({norm_mcp})"]
 
     if kind == "read_url":
         if _UUID_RE.search(inner) or "\n" in inner or "\r" in inner:
@@ -2194,6 +2634,8 @@ def sanitize_agy_allow_rule(
     if kind in ("command", "unsandboxed"):
         base_inner = inner[:-2].strip() if inner.endswith(" *") else inner
         if not base_inner or base_inner == "*":
+            return []
+        if re.match(r"^(?:mcp|read_file|write_file|edit_file|read_url)\(", base_inner):
             return []
         if (
             isolate_repo
@@ -2229,6 +2671,7 @@ def sanitize_agy_settings_file(
     repo_root: Path | None = None,
     *,
     isolate_repo: bool = True,
+    companion_repos: Sequence[Path] = (),
 ) -> int:
     """Sanitize `.daemon/agy-settings.json` in place, returning count of pruned/rewritten rules."""
     if not settings_file.is_file():
@@ -2244,6 +2687,17 @@ def sanitize_agy_settings_file(
         return 0
     if not isinstance(raw, dict):
         return 0
+
+    extra_read_roots: list[Path | str] = list(companion_repos)
+    if inferred_root is not None:
+        for det in discover_companion_repos(inferred_root):
+            if det not in extra_read_roots:
+                extra_read_roots.append(det)
+    stored_approved = raw.get("approvedReadRoots")
+    if isinstance(stored_approved, list):
+        for item in stored_approved:
+            if isinstance(item, str) and item.strip():
+                extra_read_roots.append(item.strip())
 
     pruned_or_rewritten = 0
     if isolate_repo and inferred_root is not None:
@@ -2270,6 +2724,7 @@ def sanitize_agy_settings_file(
                     inferred_root,
                     isolate_repo=isolate_repo,
                     rewrite_tainted_commands=True,
+                    extra_read_roots=extra_read_roots,
                 )
                 if sanitized != [entry.strip()]:
                     pruned_or_rewritten += 1
@@ -2283,7 +2738,15 @@ def sanitize_agy_settings_file(
             perms["ask"] = [
                 a
                 for a in old_ask
-                if a not in ("command(*)", "write_file(*)", "read_file(*)", "unsandboxed(*)")
+                if a
+                not in (
+                    "command(*)",
+                    "write_file(*)",
+                    "edit_file(*)",
+                    "read_file(*)",
+                    "unsandboxed(*)",
+                    "mcp(*)",
+                )
             ]
 
     try:
@@ -2299,7 +2762,7 @@ def sanitize_agy_settings_file(
 def _is_rule_safe_to_import_for_repo(rule: str, repo_root: Path) -> bool:
     """Return `True` if a global `settings.json` allow rule is safe to inherit for `repo_root`."""
     cleaned = rule.strip()
-    if not cleaned or cleaned.startswith("write_file("):
+    if not cleaned or cleaned.startswith(("write_file(", "edit_file(")):
         return False
     sanitized = sanitize_agy_allow_rule(
         cleaned,
@@ -2318,14 +2781,23 @@ def initialize_baseline_permissions(
     default_deny: list[str] | None = None,
     isolate_repo: bool = False,
     global_settings_file: Path | None = None,
+    companion_repos: Sequence[Path] | None = None,
+    check_cmd: str = "make check",
 ) -> None:
-    """Configure least-privilege permissions in settings.json."""
+    """Configure least-privilege permissions in settings.json (`t=0` upfront pre-seeding)."""
     resolved_settings = SETTINGS_FILE if settings_file is None else settings_file
     resolved_repo_root = Path.cwd() if repo_root is None else repo_root
+    all_companions: list[Path] = list(companion_repos) if companion_repos is not None else []
+    for det_comp in discover_companion_repos(resolved_repo_root):
+        if det_comp not in all_companions:
+            all_companions.append(det_comp)
+
     resolved_allow = (
         build_safe_baseline_allow(
             resolved_repo_root,
             alt_repo_root=None if isolate_repo else ALT_REPO_ROOT,
+            companion_repos=all_companions,
+            check_cmd=check_cmd,
         )
         if safe_baseline_allow is None
         else safe_baseline_allow
@@ -2346,7 +2818,7 @@ def initialize_baseline_permissions(
                     seed_data = json.loads(seed_source.read_text(encoding="utf-8"))
                     if isinstance(seed_data, dict):
                         for k, v in seed_data.items():
-                            if k not in ("permissions", "trustedWorkspaces"):
+                            if k not in ("permissions", "trustedWorkspaces", "approvedReadRoots"):
                                 data[k] = v
                         seed_perms = seed_data.get("permissions")
                         if isinstance(seed_perms, dict):
@@ -2381,6 +2853,19 @@ def initialize_baseline_permissions(
                 if p not in trusted:
                     trusted.append(p)
 
+        approved_roots_raw = data.get("approvedReadRoots")
+        approved_roots: list[str] = (
+            [str(x) for x in approved_roots_raw if isinstance(x, str) and x.strip()]
+            if isinstance(approved_roots_raw, list)
+            else []
+        )
+        for comp in all_companions:
+            comp_str = str(comp.resolve())
+            if comp_str not in approved_roots:
+                approved_roots.append(comp_str)
+        if approved_roots:
+            data["approvedReadRoots"] = approved_roots
+
         perms: dict[str, Any] = data.setdefault("permissions", {})
         allow_list: list[str] = perms.setdefault("allow", [])
         ask_list: list[str] = perms.setdefault("ask", [])
@@ -2400,6 +2885,7 @@ def initialize_baseline_permissions(
                 resolved_repo_root if isolate_repo else None,
                 isolate_repo=isolate_repo,
                 rewrite_tainted_commands=True,
+                extra_read_roots=approved_roots,
             ):
                 if norm_r not in cleaned_allow:
                     cleaned_allow.append(norm_r)
@@ -2423,7 +2909,14 @@ def initialize_baseline_permissions(
         deny_list = perms["deny"]
 
         # 4. Remove blanket ask rules so granular allow rules take effect
-        for item in ("command(*)", "write_file(*)", "read_file(*)", "unsandboxed(*)"):
+        for item in (
+            "command(*)",
+            "write_file(*)",
+            "edit_file(*)",
+            "read_file(*)",
+            "unsandboxed(*)",
+            "mcp(*)",
+        ):
             if item in ask_list:
                 ask_list.remove(item)
                 logger.info("Removed '%s' from ask list to enable granular allow rules.", item)
@@ -2445,13 +2938,35 @@ def initialize_baseline_permissions(
         logger.warning("Could not initialize permissions in settings.json: %s", e)
 
 
+def read_agy_allow_set(settings_file: Path | None = None) -> set[str]:
+    """Return the current set of `permissions.allow` rules in `settings_file`."""
+    resolved = SETTINGS_FILE if settings_file is None else settings_file
+    if not resolved.is_file():
+        return set()
+    try:
+        raw = json.loads(resolved.read_text(encoding="utf-8"))
+        if isinstance(raw, Mapping):
+            perms = raw.get("permissions")
+            if isinstance(perms, Mapping) and isinstance(perms.get("allow"), list):
+                return {str(r).strip() for r in perms["allow"] if isinstance(r, str) and r.strip()}
+    except Exception:
+        pass
+    return set()
+
+
 def add_allowed_rules(
     rules: list[str] | str,
     *,
     settings_file: Path | None = None,
     repo_root: Path | None = None,
-) -> None:
-    """Add verified, sanitized rule(s) to permissions.allow in settings.json."""
+    companion_repos: Sequence[Path] | None = None,
+    allow_companion_read: bool = False,
+) -> list[str]:
+    """Add verified, sanitized rule(s) to permissions.allow in settings.json.
+
+    Returns the list of newly added rules (`rule not in prior_allow_set`).
+    """
+    _ = companion_repos
     resolved_settings = SETTINGS_FILE if settings_file is None else settings_file
     rule_list = [rules] if isinstance(rules, str) else rules
     is_repo_settings = resolved_settings.name == "agy-settings.json" or repo_root is not None
@@ -2459,6 +2974,7 @@ def add_allowed_rules(
     if effective_repo is None and resolved_settings.parent.name == ".daemon":
         effective_repo = resolved_settings.parent.parent
 
+    added: list[str] = []
     try:
         data: dict[str, Any] = {}
         if resolved_settings.exists():
@@ -2466,6 +2982,26 @@ def add_allowed_rules(
                 data = json.loads(resolved_settings.read_text(encoding="utf-8"))
             except Exception:
                 data = {}
+
+        approved_roots_raw = data.get("approvedReadRoots")
+        approved_roots: list[str] = (
+            [str(x) for x in approved_roots_raw if isinstance(x, str) and x.strip()]
+            if isinstance(approved_roots_raw, list)
+            else []
+        )
+
+        if allow_companion_read:
+            for raw_rule in rule_list:
+                m_rd = re.match(r"^read_file\((.+)\)$", raw_rule.strip())
+                if m_rd:
+                    rd_inner = m_rd.group(1).strip().rstrip("/")
+                    if rd_inner.startswith("/"):
+                        comp_root = resolve_companion_or_git_repo_root(rd_inner, effective_repo)
+                        chosen_root = str(comp_root) if comp_root is not None else rd_inner
+                        if chosen_root not in approved_roots:
+                            approved_roots.append(chosen_root)
+            if approved_roots:
+                data["approvedReadRoots"] = approved_roots
 
         perms = data.setdefault("permissions", {})
         allow_list: list[str] = perms.setdefault("allow", [])
@@ -2475,16 +3011,20 @@ def add_allowed_rules(
                 effective_repo if is_repo_settings else None,
                 isolate_repo=is_repo_settings,
                 rewrite_tainted_commands=True,
+                extra_read_roots=approved_roots,
+                allow_companion_read=allow_companion_read,
             )
             for rule in sanitized_rules:
                 if rule not in allow_list:
                     allow_list.append(rule)
+                    added.append(rule)
                     logger.info("[+] Whitelisted rule: %s", rule)
 
         resolved_settings.parent.mkdir(parents=True, exist_ok=True)
         resolved_settings.write_text(json.dumps(data, indent=2), encoding="utf-8")
     except Exception as e:
         logger.error("Failed to write rule to settings.json: %s", e)
+    return added
 
 
 def _expand_tmp_path_aliases(path_str: str) -> list[str]:
@@ -2511,12 +3051,43 @@ def _expand_tmp_path_aliases(path_str: str) -> list[str]:
     return deduped
 
 
+def build_mcp_allow_rules(
+    target: str | None,
+    *,
+    server_wide: bool = True,
+    server_wildcard: bool | None = None,
+) -> list[str]:
+    """Build `mcp(...)` allowlist rules for an MCP server/tool — NEVER `command(...)`."""
+    eff_wide = server_wildcard if server_wildcard is not None else server_wide
+    norm = _normalize_mcp_target(target)
+    if not norm:
+        return []
+    if "/" in norm:
+        server_name, tool_part = norm.split("/", 1)
+        server_name = server_name.strip()
+        tool_part = tool_part.strip()
+        if not server_name:
+            return []
+        rules: list[str] = []
+        if eff_wide:
+            rules.append(f"mcp({server_name}/*)")
+            if tool_part and tool_part != "*":
+                rules.append(f"mcp({server_name}/{tool_part})")
+        else:
+            rules.append(f"mcp({server_name}/{tool_part or '*'})")
+        return list(dict.fromkeys(rules))
+
+    return [f"mcp({norm}/*)"] if eff_wide else [f"mcp({norm})"]
+
+
 def build_read_file_allow_rules(
     target: str,
     *,
     directory_scope: bool = False,
+    repo_root: Path | None = None,
+    companion_repos: Sequence[Path] = (),
 ) -> list[str]:
-    """Build `read_file(...)` allowlist rules for a file or its enclosing directory."""
+    """Build `read_file(...)` allowlist rules, generalizing sibling repos to their root."""
     cleaned = target.strip()
     if not cleaned:
         return []
@@ -2539,12 +3110,20 @@ def build_read_file_allow_rules(
             else:
                 base_dir = "/private/tmp"
         else:
-            p = Path(cleaned.rstrip("/"))
-            is_dir = cleaned.endswith("/")
-            if not is_dir:
-                with contextlib.suppress(OSError):
-                    is_dir = p.is_dir()
-            base_dir = str(p if is_dir else p.parent)
+            companion_or_git_root = resolve_companion_or_git_repo_root(
+                cleaned,
+                repo_root=repo_root,
+                companion_repos=companion_repos,
+            )
+            if companion_or_git_root is not None:
+                base_dir = str(companion_or_git_root)
+            else:
+                p = Path(cleaned.rstrip("/"))
+                is_dir = cleaned.endswith("/")
+                if not is_dir:
+                    with contextlib.suppress(OSError):
+                        is_dir = p.is_dir()
+                base_dir = str(p if is_dir else p.parent)
 
         for alias in _expand_tmp_path_aliases(base_dir.rstrip("/")):
             for candidate in (f"read_file({alias})", f"read_file({alias}/)"):
@@ -2625,6 +3204,30 @@ def whitelist_url_in_settings(
         rule = f"read_url({raw})" if raw else "read_url(*)"
     add_allowed_rules(rule, settings_file=settings_file)
     return rule
+
+
+_CORRUPT_OR_MISSING_SESSION_PATTERNS: tuple[str, ...] = (
+    "conversation not found",
+    "session not found",
+    "no such conversation",
+    "unknown conversation",
+    "could not find conversation",
+    "failed to load conversation",
+    "corrupt conversation",
+    "corrupted conversation",
+    "corrupt session",
+    "missing session",
+    "invalid conversation",
+    "transcript is corrupt",
+)
+
+
+def is_corrupt_or_missing_session_error(full_output: str, returncode: int) -> bool:
+    """Return `True` if resuming `-r <conversation_id>` failed due to a missing/corrupt session."""
+    if returncode == 0 or not full_output:
+        return False
+    lowered = full_output.lower()
+    return any(pat in lowered for pat in _CORRUPT_OR_MISSING_SESSION_PATTERNS)
 
 
 def is_transient_session_error(full_output: str, returncode: int) -> tuple[bool, str]:
@@ -2922,15 +3525,7 @@ class AntigravityAgent(AgentBackend):
             summaries_db=self.summaries_db,
         )
 
-        has_output_denial = bool(
-            self._last_turn_output
-            and (
-                "jetski: no output produced" in self._last_turn_output
-                or "auto-denied" in self._last_turn_output
-                or "permission check failed" in self._last_turn_output
-                or "user denied permission" in self._last_turn_output
-            )
-        )
+        has_output_denial = is_jetski_permission_denial(self._last_turn_output)
 
         perm_info: tuple[str, str | None] | None = None
         if transcript_denial and (transcript_denial[0] or transcript_denial[1]):
@@ -2971,33 +3566,51 @@ class AntigravityAgent(AgentBackend):
         denial: PermissionDenial,
         repo_root: Path,
     ) -> bool:
-        """Persist an allow rule for `denial` in `settings.json`."""
+        """Persist an allow rule for `denial` in `settings.json`, verifying allowlist changed."""
         try:
+            prior_allow = read_agy_allow_set(self.settings_file)
             if denial.tool_name == "read_url":
                 whitelist_url_in_settings(
                     denial.resource,
                     settings_file=self.settings_file,
                 )
-            elif denial.tool_name == "write_file":
+            elif denial.tool_name == "mcp":
+                mcp_rules = build_mcp_allow_rules(denial.resource, server_wide=True)
+                if not mcp_rules:
+                    return False
+                add_allowed_rules(mcp_rules, settings_file=self.settings_file, repo_root=repo_root)
+            elif denial.tool_name in ("write_file", "edit_file"):
+                cat = denial.tool_name
                 if denial.resource:
                     add_allowed_rules(
-                        f"write_file({denial.resource})",
+                        f"{cat}({denial.resource})",
                         settings_file=self.settings_file,
+                        repo_root=repo_root,
                     )
                 else:
                     add_allowed_rules(
                         [
-                            f"write_file({repo_root})",
-                            f"write_file({repo_root}/)",
-                            f"write_file({repo_root.resolve()})",
-                            f"write_file({repo_root.resolve()}/)",
+                            f"{cat}({repo_root})",
+                            f"{cat}({repo_root}/)",
+                            f"{cat}({repo_root.resolve()})",
+                            f"{cat}({repo_root.resolve()}/)",
                         ],
                         settings_file=self.settings_file,
+                        repo_root=repo_root,
                     )
             elif denial.tool_name == "read_file":
                 if denial.resource:
-                    rules = build_read_file_allow_rules(denial.resource, directory_scope=True)
-                    add_allowed_rules(rules, settings_file=self.settings_file)
+                    rules = build_read_file_allow_rules(
+                        denial.resource,
+                        directory_scope=True,
+                        repo_root=repo_root,
+                    )
+                    add_allowed_rules(
+                        rules,
+                        settings_file=self.settings_file,
+                        repo_root=repo_root,
+                        allow_companion_read=True,
+                    )
                 else:
                     return False
             elif denial.tool_name in ("command", "unsandboxed"):
@@ -3008,6 +3621,7 @@ class AntigravityAgent(AgentBackend):
                     target,
                     perm_kind=denial.tool_name,
                     settings_file=self.settings_file,
+                    repo_root=repo_root,
                 )
             else:
                 rule = (
@@ -3015,7 +3629,8 @@ class AntigravityAgent(AgentBackend):
                     if denial.resource
                     else f"{denial.tool_name}(*)"
                 )
-                add_allowed_rules(rule, settings_file=self.settings_file)
-            return True
+                add_allowed_rules(rule, settings_file=self.settings_file, repo_root=repo_root)
+            post_allow = read_agy_allow_set(self.settings_file)
+            return bool(post_allow - prior_allow)
         except Exception:
             return False

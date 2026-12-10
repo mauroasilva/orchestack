@@ -9,8 +9,9 @@ import json
 import logging
 import re
 import subprocess
+import time
 import urllib.parse
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,7 @@ from orchestack.recovery import (
     SecurityFinding,
     clean_ci_job_trace,
     extract_security_findings_from_trace,
+    parse_gitlab_vulnerability_findings,
     parse_security_report_json,
 )
 
@@ -176,6 +178,9 @@ class GitLabForge:
         run_cmd_fn: RunCmdCallable | None = None,
         check_network_fn: Callable[[], bool] | None = None,
         wait_network_fn: Callable[[], bool] | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        vuln_findings_max_attempts: int = 3,
+        vuln_findings_retry_seconds: float = 5.0,
     ) -> None:
         self.repo_root = repo_root
         self.glab_bin = glab_bin
@@ -185,6 +190,9 @@ class GitLabForge:
         self._run_cmd_fn: RunCmdCallable = run_cmd_fn or _default_run_cmd
         self._check_network_fn = check_network_fn
         self._wait_network_fn = wait_network_fn
+        self._sleep_fn = sleep_fn
+        self._vuln_findings_max_attempts = max(1, vuln_findings_max_attempts)
+        self._vuln_findings_retry_seconds = max(0.0, vuln_findings_retry_seconds)
 
     @property
     def encoded_project_path(self) -> str:
@@ -791,6 +799,62 @@ class GitLabForge:
             findings.extend(extract_security_findings_from_trace(raw_trace, scanner_name=jname))
         return findings
 
+    def fetch_pipeline_vulnerability_findings(
+        self,
+        pipeline_id: int | str,
+        *,
+        jobs: Sequence[Mapping[str, Any]] = (),
+        wait_for_store_scans: bool = True,
+    ) -> list[SecurityFinding]:
+        """Query `/api/v4/projects/:id/pipelines/:pipeline_id/vulnerability_findings` with retry.
+
+        Waits briefly when scanner jobs finished recently and `Security::StoreScansWorker` has not
+        populated pipeline findings yet (`[]` on initial poll).
+        """
+        endpoint = (
+            f"projects/{self.encoded_project_path}/pipelines/{pipeline_id}/vulnerability_findings"
+        )
+        attempts = self._vuln_findings_max_attempts if wait_for_store_scans else 1
+
+        for attempt in range(1, attempts + 1):
+            res = self._run_cmd([self.glab_bin, "api", endpoint], check=False)
+            if res.returncode != 0:
+                break
+            raw_out = (res.stdout or "").strip()
+            if raw_out:
+                parsed = parse_gitlab_vulnerability_findings(raw_out)
+                if parsed:
+                    return parsed
+                if raw_out != "[]" and '"vulnerability_findings":[]' not in raw_out.replace(
+                    " ", ""
+                ):
+                    break
+            if attempt < attempts and self._vuln_findings_retry_seconds > 0:
+                self._sleep_fn(self._vuln_findings_retry_seconds)
+
+        # Fallback: inspect completed `allow_failure` scanner jobs on the pipeline if endpoint
+        # returned 404/empty (e.g. GitLab Free or non-Ultimate self-hosted instances).
+        fallback: list[SecurityFinding] = []
+        for sjob in jobs:
+            if not isinstance(sjob, Mapping):
+                continue
+            if self._classify_check(dict(sjob)) == "fail":
+                continue
+            if self._is_security_job(sjob) and str(sjob.get("stage") or "").lower() != ".post":
+                fallback.extend(self.fetch_job_security_findings(sjob))
+        return fallback
+
+    @staticmethod
+    def _dedupe_security_findings(findings: Sequence[SecurityFinding]) -> list[SecurityFinding]:
+        seen: set[tuple[str, str, int | None, str]] = set()
+        unique: list[SecurityFinding] = []
+        for f in findings:
+            key = (f.scanner, f.file, f.start_line, f.display_name)
+            if key not in seen:
+                seen.add(key)
+                unique.append(f)
+        return unique
+
     def fetch_latest_failed_ci_run(self, branch_name: str) -> dict[str, Any] | None:
         """Return failed GitLab CI pipeline details, cleaned job traces, and security findings."""
         encoded_branch = urllib.parse.quote(branch_name, safe="")
@@ -819,6 +883,7 @@ class GitLabForge:
             jobs = self.get_pipeline_jobs(pipeline_id) if pipeline_id is not None else []
             failed_traces: list[str] = []
             security_findings: list[SecurityFinding] = []
+            saw_security_or_post_failure = False
             quota_failure = is_gitlab_ci_quota_failure(latest)
 
             for job in jobs:
@@ -826,6 +891,8 @@ class GitLabForge:
                     continue
                 if is_gitlab_ci_quota_failure(job):
                     quota_failure = True
+                if self._is_security_job(job):
+                    saw_security_or_post_failure = True
                 jid = job.get("id")
                 jname = str(job.get("name") or jid or "job")
                 raw_trace = ""
@@ -836,7 +903,12 @@ class GitLabForge:
                     cleaned_trace = (
                         raw_trace.strip()
                         if quota_failure
-                        else clean_ci_job_trace(raw_trace, max_chars=4000, max_lines=80)
+                        else clean_ci_job_trace(
+                            raw_trace,
+                            max_chars=8000,
+                            max_lines=150,
+                            tail_lines=120,
+                        )
                     )
                     if cleaned_trace:
                         failed_traces.append(f"=== Job: {jname} (#{jid}) ===\n{cleaned_trace}")
@@ -846,6 +918,18 @@ class GitLabForge:
                     security_findings.extend(
                         self.fetch_job_security_findings(job, raw_trace=raw_trace)
                     )
+
+            if not quota_failure and saw_security_or_post_failure and pipeline_id is not None:
+                vuln_api_findings = self.fetch_pipeline_vulnerability_findings(
+                    pipeline_id,
+                    jobs=jobs,
+                    wait_for_store_scans=True,
+                )
+                security_findings = self._dedupe_security_findings(
+                    [*vuln_api_findings, *security_findings]
+                )
+            elif security_findings:
+                security_findings = self._dedupe_security_findings(security_findings)
 
             combined_logs = "\n\n".join(failed_traces)
             if len(combined_logs) > MAX_FAILED_LOG_CHARS:

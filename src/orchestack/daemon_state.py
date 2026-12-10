@@ -36,22 +36,49 @@ from orchestack.telemetry.reporter import (
 
 logger = logging.getLogger("orchestack.daemon_state")
 
-PROMPT_CACHE_TTL_SECONDS = 240
+KV_CACHE_TTL_SECONDS = 300
+PROMPT_CACHE_TTL_SECONDS = KV_CACHE_TTL_SECONDS
 MAX_CONVERSATION_STEPS = 160
-MAX_CONVERSATION_CONTEXT_TOKENS = 100_000
+MAX_RESUME_CONTEXT_TOKENS = 350_000
+MAX_CONVERSATION_CONTEXT_TOKENS = MAX_RESUME_CONTEXT_TOKENS
+COLD_REPREFILL_CONTEXT_TOKENS = 120_000
 HEAL_EFFORT = "medium"
 HEAL_ESCALATED_EFFORT = "high"
 
-ConversationKind = Literal["initial", "dod_retry", "ci_heal", "review"]
+ConversationKind = Literal["initial", "dod_retry", "ci_heal", "review", "review_feedback"]
+EndedReason = Literal[
+    "completed",
+    "permission_denied",
+    "dod_failed",
+    "ci_failed",
+    "context_limit",
+    "aborted",
+]
 RouteReason = Literal[
     "no_prior_conversation",
     "warm_lean",
+    "cold_lean",
     "cold_cache",
     "max_steps",
     "max_context_tokens",
 ]
 
-_VALID_KINDS: frozenset[str] = frozenset({"initial", "dod_retry", "ci_heal", "review"})
+_VALID_KINDS: frozenset[str] = frozenset(
+    {"initial", "dod_retry", "ci_heal", "review", "review_feedback"}
+)
+_VALID_ENDED_REASONS: frozenset[str] = frozenset(
+    {
+        "completed",
+        "permission_denied",
+        "dod_failed",
+        "ci_failed",
+        "context_limit",
+        "aborted",
+    }
+)
+_HEAL_CONVERSATION_KINDS: frozenset[str] = frozenset(
+    {"dod_retry", "ci_heal", "review", "review_feedback"}
+)
 
 
 def _utc_iso(dt: datetime.datetime | float | None = None) -> str:
@@ -68,6 +95,13 @@ def _coerce_kind(raw: Any, default: ConversationKind = "initial") -> Conversatio
     s = str(raw or "").strip().lower()
     if s in _VALID_KINDS:
         return cast(ConversationKind, s)
+    return default
+
+
+def _coerce_ended_reason(raw: Any, default: EndedReason = "completed") -> EndedReason:
+    s = str(raw or "").strip().lower()
+    if s in _VALID_ENDED_REASONS:
+        return cast(EndedReason, s)
     return default
 
 
@@ -131,6 +165,7 @@ class ConversationRecord:
 
     conversation_id: str
     kind: ConversationKind = "initial"
+    ended_reason: EndedReason = "completed"
     started_at: str = ""
     last_active_at: str = ""
     steps: int = 0
@@ -143,6 +178,7 @@ class ConversationRecord:
         return {
             "conversation_id": self.conversation_id,
             "kind": self.kind,
+            "ended_reason": self.ended_reason,
             "started_at": self.started_at,
             "last_active_at": self.last_active_at,
             "steps": int(self.steps),
@@ -160,6 +196,7 @@ class ConversationRecord:
         return cls(
             conversation_id=cid,
             kind=_coerce_kind(raw.get("kind"), "initial"),
+            ended_reason=_coerce_ended_reason(raw.get("ended_reason"), "completed"),
             started_at=started,
             last_active_at=last_active,
             steps=int(raw.get("steps") or 0),
@@ -804,15 +841,47 @@ def decide_conversation_routing(
     prompt_slug: str,
     *,
     now: datetime.datetime | float | None = None,
-    prompt_cache_ttl_seconds: int = PROMPT_CACHE_TTL_SECONDS,
-    max_conversation_steps: int = MAX_CONVERSATION_STEPS,
-    max_conversation_context_tokens: int = MAX_CONVERSATION_CONTEXT_TOKENS,
+    kv_cache_ttl_seconds: int | None = None,
+    prompt_cache_ttl_seconds: int | None = None,
+    max_resume_context_tokens: int | None = None,
+    max_conversation_context_tokens: int | None = None,
+    cold_reprefill_context_tokens: int = COLD_REPREFILL_CONTEXT_TOKENS,
+    max_conversation_steps: int | None = None,
 ) -> ConversationRouteDecision:
     """Decide whether to resume `-r <latest_conversation_id>` or start a fresh session.
 
-    Only `latest_conversation_id` is ever eligible for `-r` resumption; older sessions in
-    `conversations` have a stale view of files edited by newer fix sessions and are never resumed.
+    Routing rules:
+    1. If `current_context_tokens >= max_resume_context_tokens` (default `350_000`), roll over to
+       a fresh session with a `Repair Context Pack` (`reason="max_context_tokens"`).
+    2. If `now - last_active_at < kv_cache_ttl_seconds` (default `300s`), ALWAYS resume
+       `latest_conversation_id` (`reason="warm_lean"`).
+    3. If `now - last_active_at >= kv_cache_ttl_seconds` (KV cache is cold):
+       - Roll over (`reason="cold_cache"`) when
+         `current_context_tokens >= cold_reprefill_context_tokens` (default `120_000` tokens,
+         where cold 4x re-prefill costs more than starting fresh).
+       - Resume (`reason="cold_lean"`) when
+         `current_context_tokens < cold_reprefill_context_tokens`.
     """
+    _ = max_conversation_steps
+    eff_ttl = (
+        kv_cache_ttl_seconds
+        if kv_cache_ttl_seconds is not None
+        else (
+            prompt_cache_ttl_seconds
+            if prompt_cache_ttl_seconds is not None
+            else KV_CACHE_TTL_SECONDS
+        )
+    )
+    eff_max_ctx = (
+        max_resume_context_tokens
+        if max_resume_context_tokens is not None
+        else (
+            max_conversation_context_tokens
+            if max_conversation_context_tokens is not None
+            else MAX_RESUME_CONTEXT_TOKENS
+        )
+    )
+
     prompt_rec = state.sessions_by_prompt.get(prompt_slug)
     if prompt_rec is None:
         return ConversationRouteDecision(
@@ -838,42 +907,34 @@ def decide_conversation_routing(
         now_ts = dt.timestamp()
 
     last_ts = parse_iso_timestamp(latest.last_active_at)
-    if last_ts is None:
-        return ConversationRouteDecision(
-            resume=False,
-            conversation_id=None,
-            reason="cold_cache",
-            elapsed_seconds=None,
-            steps=latest.steps,
-            current_context_tokens=latest.current_context_tokens,
-        )
+    elapsed: float | None = max(0.0, now_ts - last_ts) if last_ts is not None else None
 
-    elapsed = max(0.0, now_ts - last_ts)
-    if elapsed > float(prompt_cache_ttl_seconds):
-        return ConversationRouteDecision(
-            resume=False,
-            conversation_id=None,
-            reason="cold_cache",
-            elapsed_seconds=elapsed,
-            steps=latest.steps,
-            current_context_tokens=latest.current_context_tokens,
-        )
-
-    if latest.steps >= max_conversation_steps:
-        return ConversationRouteDecision(
-            resume=False,
-            conversation_id=None,
-            reason="max_steps",
-            elapsed_seconds=elapsed,
-            steps=latest.steps,
-            current_context_tokens=latest.current_context_tokens,
-        )
-
-    if latest.current_context_tokens >= max_conversation_context_tokens:
+    if latest.current_context_tokens >= eff_max_ctx:
         return ConversationRouteDecision(
             resume=False,
             conversation_id=None,
             reason="max_context_tokens",
+            elapsed_seconds=elapsed,
+            steps=latest.steps,
+            current_context_tokens=latest.current_context_tokens,
+        )
+
+    if elapsed is None or elapsed >= float(eff_ttl):
+        if latest.current_context_tokens >= cold_reprefill_context_tokens or (
+            elapsed is None and latest.current_context_tokens == 0
+        ):
+            return ConversationRouteDecision(
+                resume=False,
+                conversation_id=None,
+                reason="cold_cache",
+                elapsed_seconds=elapsed,
+                steps=latest.steps,
+                current_context_tokens=latest.current_context_tokens,
+            )
+        return ConversationRouteDecision(
+            resume=True,
+            conversation_id=latest.conversation_id,
+            reason="cold_lean",
             elapsed_seconds=elapsed,
             steps=latest.steps,
             current_context_tokens=latest.current_context_tokens,
@@ -895,6 +956,7 @@ def record_conversation_turn(
     prompt_slug: str,
     conversation_id: str,
     kind: ConversationKind = "initial",
+    ended_reason: EndedReason | None = None,
     repo_root: Path | str = "",
     prompt_name: str | None = None,
     completed_at: datetime.datetime | float | str | None = None,
@@ -956,6 +1018,7 @@ def record_conversation_turn(
         existing = ConversationRecord(
             conversation_id=clean_cid,
             kind=kind,
+            ended_reason=ended_reason if ended_reason is not None else "completed",
             started_at=start_iso,
             last_active_at=done_iso,
             steps=initial_steps,
@@ -967,6 +1030,8 @@ def record_conversation_turn(
         p_rec.conversations.append(existing)
     else:
         existing.last_active_at = done_iso
+        if ended_reason is not None:
+            existing.ended_reason = ended_reason
         if total_steps_snapshot is not None:
             existing.steps = max(existing.steps, total_steps_snapshot)
         elif steps_delta > 0:
@@ -1014,6 +1079,30 @@ def record_conversation_turn(
     return existing
 
 
+def mark_conversation_ended_reason(
+    session_state_file: Path,
+    *,
+    prompt_slug: str,
+    conversation_id: str | None,
+    ended_reason: EndedReason,
+) -> bool:
+    """Update `ended_reason` on `conversation_id` inside `.daemon/session_state.json`."""
+    if not conversation_id or not session_state_file.is_file():
+        return False
+    state = load_daemon_session_state(session_state_file)
+    p_rec = state.sessions_by_prompt.get(prompt_slug)
+    if p_rec is None:
+        return False
+    clean_cid = conversation_id.strip()
+    for rec in reversed(p_rec.conversations):
+        if rec.conversation_id == clean_cid:
+            if rec.ended_reason != ended_reason:
+                rec.ended_reason = ended_reason
+                save_daemon_session_state(session_state_file, state)
+            return True
+    return False
+
+
 def sync_conversation_from_transcript(
     session_state_file: Path,
     *,
@@ -1021,6 +1110,7 @@ def sync_conversation_from_transcript(
     prompt_slug: str,
     conversation_id: str,
     kind: ConversationKind = "initial",
+    ended_reason: EndedReason | None = None,
     brain_dir: Path | None = None,
     summaries_db: Path | None = None,
     wall_duration_seconds: float = 0.0,
@@ -1065,6 +1155,7 @@ def sync_conversation_from_transcript(
         prompt_slug=prompt_slug,
         conversation_id=conversation_id,
         kind=kind,
+        ended_reason=ended_reason,
         repo_root=repo_root,
         prompt_name=f"{prompt_slug}.md",
         completed_at=completed_at,
@@ -1085,6 +1176,170 @@ def sync_conversation_from_transcript(
     )
     save_daemon_session_state(session_state_file, state)
     return rec
+
+
+def build_phase_metrics_record(
+    state: DaemonSessionState,
+    prompt_slug: str,
+    *,
+    prompt_name: str | None = None,
+    branch: str = "",
+    pr_number: int | str | None = None,
+    status: str = "pr_opened",
+    wall_duration_seconds: float = 0.0,
+    ci_wait_seconds: float = 0.0,
+    ci_heal_attempts: int = 0,
+    review_feedback_attempts: int = 0,
+    fallback_conv_id: str | None = None,
+    fallback_metrics: Mapping[str, Any] | None = None,
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    """Build an authoritative `daemon_metrics.jsonl` phase record from aggregated `billed_usage`."""
+    clean_slug = prompt_slug.removesuffix("-impl")
+    p_rec = state.sessions_by_prompt.get(prompt_slug) or state.sessions_by_prompt.get(clean_slug)
+    convs = list(p_rec.conversations) if p_rec is not None else []
+
+    if convs:
+        total_usage = p_rec.total_billed_usage() if p_rec is not None else BilledUsage()
+        in_tok = total_usage.input_tokens
+        cw_tok = total_usage.cache_write_tokens
+        cr_tok = total_usage.cache_read_tokens
+        out_tok = total_usage.output_tokens
+        tot_tok = total_usage.total_tokens
+        cost_usd = round(sum(c.billed_usage.cost_usd for c in convs), 4)
+        dur_sec = (
+            round(total_usage.duration_seconds, 1)
+            if total_usage.duration_seconds > 0.0
+            else round(wall_duration_seconds, 1)
+        )
+        total_steps = sum(c.steps for c in convs)
+        conv_count = len(convs)
+        latest_cid: str | None = (p_rec.latest_conversation_id if p_rec else None) or convs[
+            -1
+        ].conversation_id
+        models = p_rec.models_used() if p_rec is not None else ["gemini"]
+        primary_model = ", ".join(models)
+        backend_name = convs[-1].backend or "agy"
+
+        last_initial_idx = -1
+        for idx, c in enumerate(convs):
+            if c.kind == "initial":
+                last_initial_idx = idx
+
+        discarded_cost = 0.0
+        heal_cost = 0.0
+        for idx, c in enumerate(convs):
+            if c.kind in _HEAL_CONVERSATION_KINDS:
+                heal_cost += c.billed_usage.cost_usd
+            elif c.kind == "initial":
+                is_superseded_initial = idx < last_initial_idx
+                is_failed_terminal = status == "session_failed" or c.ended_reason in {
+                    "permission_denied",
+                    "context_limit",
+                    "aborted",
+                }
+                if is_superseded_initial or (is_failed_terminal and c.ended_reason != "completed"):
+                    discarded_cost += c.billed_usage.cost_usd
+
+        discarded_cost_usd = round(discarded_cost, 4)
+        heal_cost_usd = round(heal_cost, 4)
+    else:
+        fb = fallback_metrics or {}
+        in_tok = int(fb.get("input_tokens") or fb.get("input_tokens_estimate") or 0)
+        cw_tok = int(fb.get("cache_write_tokens") or 0)
+        cr_tok = int(fb.get("cache_read_tokens") or 0)
+        out_tok = int(fb.get("output_tokens") or fb.get("output_tokens_estimate") or 0)
+        tot_tok = in_tok + cw_tok + cr_tok + out_tok
+        cost_usd = round(
+            float(fb.get("cost_usd") or fb.get("estimated_cost_usd") or 0.0),
+            4,
+        )
+        dur_sec = round(float(fb.get("duration_seconds") or wall_duration_seconds or 0.0), 1)
+        total_steps = int(fb.get("steps") or fb.get("total_steps") or 0)
+        conv_count = 1 if (fallback_conv_id or tot_tok > 0 or total_steps > 0) else 0
+        latest_cid = fallback_conv_id
+        primary_model = str(fb.get("model") or "gemini")
+        backend_name = str(fb.get("backend") or "agy")
+        discarded_cost_usd = cost_usd if status == "session_failed" else 0.0
+        heal_cost_usd = 0.0
+
+    prompt_pool = in_tok + cw_tok + cr_tok
+    cache_hit_ratio = round(cr_tok / prompt_pool, 4) if prompt_pool > 0 else 0.0
+    ts = timestamp or _utc_iso()
+
+    return {
+        "record_scope": "phase",
+        "timestamp": ts,
+        "session_id": latest_cid,
+        "prompt_name": prompt_name or f"{clean_slug}.md",
+        "prompt_slug": clean_slug,
+        "branch": branch,
+        "pr_number": pr_number,
+        "status": status,
+        "backend": backend_name,
+        "model": primary_model,
+        "conversation_count": conv_count,
+        "total_steps": total_steps,
+        "session_duration_seconds": dur_sec,
+        "ci_wait_seconds": round(ci_wait_seconds, 1),
+        "ci_heal_attempts": int(ci_heal_attempts),
+        "review_feedback_attempts": int(review_feedback_attempts),
+        "input_tokens": in_tok,
+        "cache_write_tokens": cw_tok,
+        "cache_read_tokens": cr_tok,
+        "output_tokens": out_tok,
+        "total_tokens": tot_tok,
+        "cache_hit_ratio": cache_hit_ratio,
+        "discarded_cost_usd": discarded_cost_usd,
+        "heal_cost_usd": heal_cost_usd,
+        "cost_usd": cost_usd,
+        "input_tokens_estimate": prompt_pool,
+        "output_tokens_estimate": out_tok,
+        "total_tokens_estimate": tot_tok,
+        "estimated_cost_usd": cost_usd,
+    }
+
+
+def upsert_phase_daemon_metrics(metrics_file: Path, record: Mapping[str, Any]) -> None:
+    """Write or update the authoritative phase telemetry row in `logs/daemon_metrics.jsonl`."""
+    metrics_file.parent.mkdir(parents=True, exist_ok=True)
+    payload = dict(record)
+    if "timestamp" not in payload:
+        payload["timestamp"] = _utc_iso()
+
+    target_slug = str(payload.get("prompt_slug") or "").strip().removesuffix("-impl")
+    if not target_slug or not metrics_file.is_file():
+        with metrics_file.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(payload) + "\n")
+        return
+
+    existing_lines = metrics_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    new_lines: list[str] = []
+    replaced = False
+    for raw_ln in existing_lines:
+        stripped = raw_ln.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("{"):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict):
+                    row_slug = str(parsed.get("prompt_slug") or "").strip().removesuffix("-impl")
+                    if row_slug == target_slug:
+                        if not replaced:
+                            new_lines.append(json.dumps(payload))
+                            replaced = True
+                        continue
+            except json.JSONDecodeError:
+                pass
+        new_lines.append(raw_ln)
+
+    if not replaced:
+        new_lines.append(json.dumps(payload))
+
+    tmp_path = metrics_file.with_suffix(".jsonl.tmp")
+    tmp_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    tmp_path.replace(metrics_file)
 
 
 def resolve_heal_effort(

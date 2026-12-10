@@ -83,6 +83,8 @@ class ModelPricing:
 
 MODEL_PRICING_TABLE: dict[str, ModelPricing] = {
     # Google Gemini (Antigravity)
+    "gemini-4-carbon-high": ModelPricing(1.25, 1.25, 0.3125, 5.00),
+    "gemini-4-carbon": ModelPricing(1.25, 1.25, 0.3125, 5.00),
     "gemini-2.5-pro": ModelPricing(1.25, 1.25, 0.3125, 5.00),
     "gemini-3.1-pro": ModelPricing(1.25, 1.25, 0.3125, 5.00),
     "gemini-3-pro": ModelPricing(1.25, 1.25, 0.3125, 5.00),
@@ -1441,7 +1443,7 @@ def parse_daemon_log_file(
                 or rec.get("total_tokens_estimate")
                 or (in_tok + cache_write_tok + cache_read_tok + out_tok)
             )
-            raw_cost = float(rec.get("estimated_cost_usd") or 0.0)
+            raw_cost = float(rec.get("cost_usd") or rec.get("estimated_cost_usd") or 0.0)
             est_cost = (
                 raw_cost
                 if raw_cost > 0.0
@@ -1607,6 +1609,7 @@ def collect_multi_agent_telemetry(
         if s.prompt_num and not s.session_id.startswith(("metrics-", "legacy-"))
     }
 
+    session_state_pnums: set[str] = set()
     session_state_path = root / ".daemon" / "session_state.json"
     if session_state_path.is_file():
         try:
@@ -1626,6 +1629,8 @@ def collect_multi_agent_telemetry(
                     convs = p_entry.get("conversations")
                     if not isinstance(convs, list):
                         continue
+                    if pnum and convs:
+                        session_state_pnums.add(pnum)
                     for conv in convs:
                         if not isinstance(conv, Mapping):
                             continue
@@ -1652,15 +1657,23 @@ def collect_multi_agent_telemetry(
                             if pnum and not ex_sess.prompt_num:
                                 ex_sess.prompt_num = pnum
                                 ex_sess.prompt_slug = c_slug
-                            if tot_t > ex_sess.total_tokens:
+                            if model_str not in {"", "gemini", "unknown"} and ex_sess.model in {
+                                "",
+                                "gemini",
+                                "unknown",
+                            }:
+                                ex_sess.model = model_str
+                            if tot_t >= ex_sess.total_tokens and (tot_t > 0 or cost_u > 0.0):
                                 ex_sess.input_tokens = in_t
                                 ex_sess.cache_write_tokens = cw_t
                                 ex_sess.cache_read_tokens = cr_t
                                 ex_sess.cached_input_tokens = cr_t
                                 ex_sess.output_tokens = out_t
                                 ex_sess.total_tokens = tot_t
-                                ex_sess.estimated_cost_usd = max(ex_sess.estimated_cost_usd, cost_u)
-                                ex_sess.duration_seconds = max(ex_sess.duration_seconds, dur_s)
+                                if cost_u > 0.0:
+                                    ex_sess.estimated_cost_usd = cost_u
+                                if dur_s > 0.0:
+                                    ex_sess.duration_seconds = dur_s
                         elif tot_t > 0 or dur_s > 0.0 or cost_u > 0.0:
                             by_key[key] = SessionTelemetry(
                                 session_id=cid,
@@ -1704,6 +1717,12 @@ def collect_multi_agent_telemetry(
                 continue
             seen_log_files.add(resolved_cand)
             for item in parse_daemon_log_file(candidate, slug_map=slug_map):
+                if (
+                    candidate.name in {"daemon_metrics.jsonl", "metrics.jsonl"}
+                    and item.prompt_num
+                    and item.prompt_num in session_state_pnums
+                ):
+                    continue
                 if (
                     item.session_id.startswith("metrics-")
                     and item.prompt_num in live_prompts_with_transcript

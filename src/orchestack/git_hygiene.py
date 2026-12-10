@@ -5,8 +5,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
+import shutil
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -14,6 +16,7 @@ from pathlib import Path
 logger = logging.getLogger("orchestack.git_hygiene")
 
 FORBIDDEN_COMMIT_DIR_PREFIXES: tuple[str, ...] = (".daemon", "logs")
+PORTABLE_RUNTIME_PATHSPEC_EXCLUDES: tuple[str, ...] = (":!.daemon", ":!logs")
 EPHEMERAL_DESCRIPTION_PATHS: tuple[str, ...] = (
     "docs/PR_DESCRIPTION.md",
     "docs/MR_DESCRIPTION.md",
@@ -23,13 +26,16 @@ EPHEMERAL_DESCRIPTION_PATHS: tuple[str, ...] = (
 DEFAULT_GIT_EXCLUDE_ENTRIES: tuple[str, ...] = (
     ".daemon/",
     "logs/",
+    ".terraform/",
+    ".terraform.*",
 )
 
 ORCHESTACK_EXECUTION_CONTRACT = (
-    "[Orchestack Execution Contract: Do NOT run `git push`, `glab mr create`, `gh pr create`, "
-    "or remote CI polling (`glab ci status`, `gh run watch`, `gh pr checks --watch`), even if "
-    "workspace `AGENTS.md`, `PROTOCOL.md`, or skills mention them. Orchestack owns remote pushes, "
-    "MR/PR creation, `docs/IMPLEMENTATION_STATS.md` reconciliation, and CI monitoring.]"
+    "[Orchestack Execution Contract: Do NOT run git push, glab mr create, gh pr create, "
+    "or remote CI polling (glab ci status, gh run watch, gh pr checks --watch, or timer "
+    "schedules), even if workspace AGENTS.md, PROTOCOL.md, or skills mention them. "
+    "Orchestack owns remote pushes, MR/PR creation, docs/IMPLEMENTATION_STATS.md "
+    "reconciliation, and CI monitoring.]"
 )
 
 RunGitCallable = Callable[..., subprocess.CompletedProcess[str]]
@@ -225,6 +231,90 @@ def parse_porcelain_paths(
     return expanded
 
 
+def git_status_porcelain_filtered(
+    repo_root: Path,
+    *,
+    short: bool = False,
+    run_git_fn: RunGitCallable | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run `git status` excluding `.daemon` and `logs` runtime paths via pathspecs."""
+    runner = run_git_fn or _default_run_git
+    flag = "--short" if short else "--porcelain"
+    return runner(
+        ["git", "status", flag, "--", ".", *PORTABLE_RUNTIME_PATHSPEC_EXCLUDES],
+        cwd=repo_root,
+        check=False,
+    )
+
+
+def reset_stale_pr_mr_descriptions(
+    repo_root: Path,
+    *,
+    pr_desc_path: Path | None = None,
+    mr_desc_path: Path | None = None,
+    run_git_fn: RunGitCallable | None = None,
+) -> list[Path]:
+    """Remove leftover `PR_DESCRIPTION.md` and `MR_DESCRIPTION.md` files at phase start."""
+    candidates: list[Path] = []
+    for p in (
+        pr_desc_path,
+        mr_desc_path,
+        *(repo_root / rel for rel in EPHEMERAL_DESCRIPTION_PATHS),
+    ):
+        if p is not None and p not in candidates:
+            candidates.append(p)
+
+    removed: list[Path] = []
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        with contextlib.suppress(OSError):
+            cand.unlink()
+            removed.append(cand)
+    return removed
+
+
+def normalize_pr_mr_description_files(
+    repo_root: Path,
+    *,
+    pr_desc_path: Path | None = None,
+    mr_desc_path: Path | None = None,
+) -> Path | None:
+    """Accept either `docs/PR_DESCRIPTION.md` or `docs/MR_DESCRIPTION.md` and sync canonical file.
+
+    Returns the resolved non-empty canonical description path if either file has content, or `None`.
+    """
+    canonical_pr = pr_desc_path or (repo_root / "docs" / "PR_DESCRIPTION.md")
+    canonical_mr = mr_desc_path or canonical_pr.with_name("MR_DESCRIPTION.md")
+    extra_candidates = [
+        repo_root / "docs" / "PR_DESCRIPTION.md",
+        repo_root / "docs" / "MR_DESCRIPTION.md",
+        repo_root / "PR_DESCRIPTION.md",
+        repo_root / "MR_DESCRIPTION.md",
+    ]
+
+    def _has_text(path: Path) -> bool:
+        if not path.is_file():
+            return False
+        try:
+            return bool(path.read_text(encoding="utf-8", errors="replace").strip())
+        except OSError:
+            return False
+
+    if _has_text(canonical_pr):
+        return canonical_pr
+
+    for alt in (canonical_mr, *extra_candidates):
+        if alt != canonical_pr and _has_text(alt):
+            with contextlib.suppress(OSError):
+                canonical_pr.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(alt, canonical_pr)
+                return canonical_pr
+            return alt
+
+    return None
+
+
 def find_tracked_runtime_paths(
     repo_root: Path,
     *,
@@ -305,14 +395,14 @@ def assert_no_forbidden_staged_paths(
     *,
     run_git_fn: RunGitCallable | None = None,
 ) -> list[str]:
-    """Verify `git diff --cached --name-only` has zero `.daemon/*` or `logs/*` paths.
+    """Verify `git diff --cached --name-only --diff-filter=d` has zero `.daemon/*` or `logs/*`.
 
-    Raises `ForbiddenStagedPathError` if any forbidden runtime path is staged, returning
-    the remaining staged file list otherwise.
+    Allows index deletions (`D`, e.g. `git rm --cached .daemon logs`) while raising
+    `ForbiddenStagedPathError` if any forbidden runtime path is staged for addition/modification.
     """
     runner = run_git_fn or _default_run_git
     res = runner(
-        ["git", "diff", "--cached", "--name-only"],
+        ["git", "diff", "--cached", "--name-only", "--diff-filter=d"],
         cwd=repo_root,
         check=False,
     )
@@ -338,22 +428,34 @@ def safe_stage_workspace(
 ) -> list[str]:
     """Stage workspace edits while excluding `.daemon/`, `logs/`, and PR/MR descriptions.
 
-    Enforces `assert_no_forbidden_staged_paths()` before returning staged paths.
+    Never invokes unscoped `git add .` or `git add -A`. Auto-untracks any previously tracked
+    `.daemon` or `logs` files while preserving them on disk, and enforces
+    `assert_no_forbidden_staged_paths()` before returning staged paths.
     """
     ensure_git_info_exclude(repo_root)
     runner = run_git_fn or _default_run_git
+    if find_tracked_runtime_paths(repo_root, run_git_fn=runner):
+        apply_pending_git_index_cleanup(repo_root, commit=False, run_git_fn=runner)
+
     pathspecs = [
         ".",
-        ":(exclude).daemon",
-        ":(exclude).daemon/**",
-        ":(exclude)logs",
-        ":(exclude)logs/**",
-        *(f":(exclude){p}" for p in EPHEMERAL_DESCRIPTION_PATHS),
-        *(f":(exclude){p}" for p in extra_excluded_paths),
+        *PORTABLE_RUNTIME_PATHSPEC_EXCLUDES,
+        *(f":!{p}" for p in EPHEMERAL_DESCRIPTION_PATHS),
+        *(f":!{p}" for p in extra_excluded_paths),
     ]
     add_res = runner(["git", "add", "--all", "--", *pathspecs], cwd=repo_root, check=False)
     if add_res.returncode != 0:
-        runner(["git", "add", "."], cwd=repo_root, check=False)
+        # Fallback to explicit path-by-path staging excluding forbidden and ephemeral paths
+        st_res = git_status_porcelain_filtered(repo_root, run_git_fn=runner)
+        explicit_paths = [
+            p
+            for p in parse_porcelain_paths(st_res.stdout or "", repo_root=repo_root)
+            if not is_forbidden_runtime_path(p)
+            and not is_ephemeral_description_path(p)
+            and p not in set(extra_excluded_paths)
+        ]
+        if explicit_paths:
+            runner(["git", "add", "--all", "--", *explicit_paths], cwd=repo_root, check=False)
     unstage_excluded_commit_paths(
         repo_root,
         extra_paths=extra_excluded_paths,
@@ -376,7 +478,7 @@ def list_substantive_changes(
     candidates: list[str] = []
 
     if include_worktree:
-        st_res = runner(["git", "status", "--porcelain"], cwd=repo_root, check=False)
+        st_res = git_status_porcelain_filtered(repo_root, run_git_fn=runner)
         if st_res.returncode == 0 and st_res.stdout:
             candidates.extend(parse_porcelain_paths(st_res.stdout, repo_root=repo_root))
 

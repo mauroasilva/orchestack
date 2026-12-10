@@ -469,7 +469,8 @@ class GitHubForge:
                     else clean_ci_job_trace(
                         failed_logs,
                         max_chars=MAX_FAILED_LOG_CHARS,
-                        max_lines=120,
+                        max_lines=150,
+                        tail_lines=120,
                     )
                 )
                 wf_name = str(run.get("workflowName") or "GitHub Actions")
