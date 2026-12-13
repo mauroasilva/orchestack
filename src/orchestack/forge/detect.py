@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import functools
 import re
 import urllib.parse
 from pathlib import Path
@@ -154,7 +155,10 @@ def create_forge_provider(
         return GitHubForge(
             repo_root=config.repo_root,
             gh_bin=gh_bin,
-            run_cmd_fn=run_cmd_fn,
+            # Run `gh` inside the target repository: `gh` infers the repo from its working
+            # directory, which differs from `--repo` when the CLI runs elsewhere.
+            run_cmd_fn=run_cmd_fn or functools.partial(_default_run_cmd, cwd=config.repo_root),
+            rest_only=config.cloud_container,
         )
     if provider == "gitlab":
         return GitLabForge(

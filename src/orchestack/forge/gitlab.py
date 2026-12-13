@@ -26,6 +26,7 @@ from orchestack.forge.github import (
     _default_run_cmd,
     truncate_pr_comment,
 )
+from orchestack.forge.markers import extract_handled_ids
 from orchestack.recovery import (
     SecurityFinding,
     clean_ci_job_trace,
@@ -1059,6 +1060,15 @@ class GitLabForge:
             try:
                 discussions = json.loads(disc_res.stdout)
                 if isinstance(discussions, list):
+                    # IDs listed in handled markers of Orchestack's own notes are processed (D17).
+                    for entry in discussions:
+                        if not isinstance(entry, dict):
+                            continue
+                        entry_notes = entry.get("notes")
+                        for note in entry_notes if isinstance(entry_notes, list) else [entry]:
+                            note_body = str((note or {}).get("body") or "")
+                            if isinstance(note, dict) and self._is_daemon_body(note_body):
+                                processed_set |= extract_handled_ids(note_body)
                     for entry in discussions:
                         if not isinstance(entry, dict):
                             continue

@@ -202,6 +202,9 @@ class RepoConfig:
     companion_repos: list[Path] = field(default_factory=list)
     heal_effort: str = "medium"
     auto_merge_base_branch: bool = False
+    # Cloud-container mode (D17): GitHub via `gh api` REST only, per-PR state on GitHub,
+    # proxy-aware connectivity checks, and a non-blocking `--once`.
+    cloud_container: bool = False
 
     def __post_init__(self) -> None:
         self.repo_root = Path(self.repo_root).resolve()
@@ -331,6 +334,7 @@ def load_repo_config(
     companion_repos: list[Path | str] | None = None,
     heal_effort: str | None = None,
     auto_merge_base_branch: bool | None = None,
+    cloud_container: bool | None = None,
     env: Mapping[str, str] | None = None,
 ) -> RepoConfig:
     """Load `RepoConfig` with precedence: CLI > `ORCHESTACK_*` env > `.orchestack.toml`."""
@@ -586,6 +590,18 @@ def load_repo_config(
     else:
         final_auto_merge_base = False
 
+    if cloud_container is not None:
+        final_cloud_container = cloud_container
+    elif "ORCHESTACK_CLOUD_CONTAINER" in environ:
+        final_cloud_container = _parse_bool_env(
+            environ["ORCHESTACK_CLOUD_CONTAINER"],
+            "ORCHESTACK_CLOUD_CONTAINER",
+        )
+    elif "cloud_container" in toml_data:
+        final_cloud_container = bool(toml_data["cloud_container"])
+    else:
+        final_cloud_container = False
+
     return RepoConfig(
         repo_root=resolved_root,
         base_branch=final_base_branch,
@@ -611,6 +627,7 @@ def load_repo_config(
         companion_repos=final_companion_repos,
         heal_effort=final_heal_effort,
         auto_merge_base_branch=final_auto_merge_base,
+        cloud_container=final_cloud_container,
     )
 
 

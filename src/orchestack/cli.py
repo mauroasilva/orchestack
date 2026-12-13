@@ -146,6 +146,7 @@ def run_daemon(
     max_auto_heal_attempts: int | None = None,
     no_require_learnings: bool = False,
     no_require_pr_description: bool = False,
+    cloud_container: bool | None = None,
 ) -> None:
     """Configure runtime and invoke `daemon_runner.main()` with constructed CLI arguments."""
     target_root = _resolve_repo_dir(repo)
@@ -159,6 +160,7 @@ def run_daemon(
         require_learnings=False if no_require_learnings else None,
         require_pr_description=False if no_require_pr_description else None,
         auto_whitelist_collaborators=auto_whitelist,
+        cloud_container=cloud_container,
     )
     daemon_mod = _load_daemon_runner_module()
     configure_runtime(cfg)
@@ -182,6 +184,10 @@ def run_daemon(
         argv.append("--auto-whitelist")
     elif auto_whitelist is False:
         argv.append("--no-auto-whitelist")
+    if cloud_container is True:
+        argv.append("--cloud-container")
+    elif cloud_container is False:
+        argv.append("--no-cloud-container")
     if interval is not None:
         argv.extend(["--poll-interval", str(interval)])
     if max_poll_interval is not None:
@@ -334,10 +340,14 @@ def _resolve_effective_agent(config: RepoConfig) -> str:
         return config.agent_type
 
 
-def collect_repo_status(repo_root: Path | None = None) -> dict[str, Any]:
+def collect_repo_status(
+    repo_root: Path | None = None,
+    *,
+    cloud_container: bool | None = None,
+) -> dict[str, Any]:
     """Gather repository configuration, daemon lock, prompt queue, and open PR/MR status."""
     target_root = _resolve_repo_dir(repo_root)
-    config = load_repo_config(repo_root=target_root)
+    config = load_repo_config(repo_root=target_root, cloud_container=cloud_container)
     detected_forge = _resolve_effective_forge(config)
     detected_agent = _resolve_effective_agent(config)
 
@@ -420,6 +430,7 @@ def collect_repo_status(repo_root: Path | None = None) -> dict[str, Any]:
         "forge": detected_forge,
         "configured_forge": config.forge_type,
         "agent": detected_agent,
+        "runtime": "cloud-container" if config.cloud_container else "local",
         "configured_agent": config.agent_type,
         "daemon_locked": daemon_locked,
         "lock_file": str(config.lock_file),
@@ -437,6 +448,7 @@ def run_doctor_checks(
     *,
     forge_override: str | None = None,
     agent_override: str | None = None,
+    cloud_container: bool | None = None,
 ) -> tuple[bool, list[dict[str, Any]]]:
     """Run diagnostic checks on `.orchestack.toml`, git remote, forge CLI auth, and agent CLI."""
     try:
@@ -462,6 +474,7 @@ def run_doctor_checks(
                 repo_root=target_root,
                 forge_type=forge_override,
                 agent_type=agent_override,
+                cloud_container=cloud_container,
             )
             checks.append(
                 {
@@ -484,6 +497,7 @@ def run_doctor_checks(
                 repo_root=target_root,
                 forge_type=forge_override,
                 agent_type=agent_override,
+                cloud_container=cloud_container,
             )
             checks.append(
                 {
@@ -506,6 +520,7 @@ def run_doctor_checks(
             repo_root=target_root,
             forge_type=forge_override or "auto",
             agent_type=agent_override or "agy",
+            cloud_container=bool(cloud_container),
         )
 
     # 2. Check valid git repository & origin remote
@@ -574,9 +589,16 @@ def run_doctor_checks(
                 }
             )
         else:
+            # Cloud containers can block GraphQL, which `gh auth status` relies on; a REST
+            # call proves the token works there (D17).
+            auth_cmd = (
+                [cli_bin_path, "api", "user", "--jq", '"authenticated as " + .login']
+                if config.cloud_container and effective_forge == "github"
+                else [cli_bin_path, "auth", "status"]
+            )
             try:
                 auth_res = subprocess.run(
-                    [cli_bin_path, "auth", "status"],
+                    auth_cmd,
                     cwd=target_root,
                     capture_output=True,
                     text=True,
@@ -689,6 +711,16 @@ def main_callback(
             help="Automatically whitelist permission denials / collaborators.",
         ),
     ] = None,
+    cloud_container: Annotated[
+        bool | None,
+        typer.Option(
+            "--cloud-container/--no-cloud-container",
+            help=(
+                "Cloud-container mode: GitHub via `gh api` REST only, per-PR state kept on "
+                "GitHub, proxy-aware connectivity checks, single-pass --once."
+            ),
+        ),
+    ] = None,
     dry_run: Annotated[
         bool,
         typer.Option("--dry-run", help="Simulate daemon loop without invoking the agent."),
@@ -740,6 +772,7 @@ def main_callback(
             agent is not None,
             interval is not None,
             auto_whitelist is not None,
+            cloud_container is not None,
             base_branch is not None,
             branch_prefix is not None,
             check_cmd is not None,
@@ -758,6 +791,7 @@ def main_callback(
                 once=once,
                 interval=interval,
                 auto_whitelist=auto_whitelist,
+                cloud_container=cloud_container,
                 dry_run=dry_run,
                 base_branch=base_branch,
                 branch_prefix=branch_prefix,
@@ -807,6 +841,16 @@ def run_cmd_entry(
             help="Automatically whitelist permission denials / collaborators.",
         ),
     ] = None,
+    cloud_container: Annotated[
+        bool | None,
+        typer.Option(
+            "--cloud-container/--no-cloud-container",
+            help=(
+                "Cloud-container mode: GitHub via `gh api` REST only, per-PR state kept on "
+                "GitHub, proxy-aware connectivity checks, single-pass --once."
+            ),
+        ),
+    ] = None,
     dry_run: Annotated[
         bool,
         typer.Option("--dry-run", help="Simulate daemon loop without invoking the agent."),
@@ -849,6 +893,7 @@ def run_cmd_entry(
             once=once,
             interval=interval,
             auto_whitelist=auto_whitelist,
+            cloud_container=cloud_container,
             dry_run=dry_run,
             base_branch=base_branch,
             branch_prefix=branch_prefix,
@@ -921,10 +966,17 @@ def status_cmd_entry(
         bool,
         typer.Option("--json", help="Output repository status as formatted JSON."),
     ] = False,
+    cloud_container: Annotated[
+        bool | None,
+        typer.Option(
+            "--cloud-container/--no-cloud-container",
+            help="Use cloud-container mode (GitHub via `gh api` REST only).",
+        ),
+    ] = None,
 ) -> None:
     """Display target repo configuration, lock status, queued prompts, and open PRs/MRs."""
     try:
-        status_data = collect_repo_status(repo_root=repo)
+        status_data = collect_repo_status(repo_root=repo, cloud_container=cloud_container)
     except (ValueError, OSError) as exc:
         _exit_with_error(exc)
     if as_json:
@@ -937,6 +989,7 @@ def status_cmd_entry(
     typer.echo(f"  Base branch     : {status_data['base_branch']}")
     typer.echo(f"  Forge provider  : {status_data['forge']}")
     typer.echo(f"  Agent backend   : {status_data['agent']}")
+    typer.echo(f"  Runtime mode    : {status_data['runtime']}")
     typer.echo(f"  Daemon lock     : {lock_str} ({status_data['lock_file']})")
     typer.echo(f"  Implemented     : {status_data['implemented_count']} prompt(s)")
     typer.echo(f"  Queued          : {status_data['queued_count']} prompt(s)")
@@ -962,6 +1015,13 @@ def doctor_cmd_entry(
         bool,
         typer.Option("--json", help="Output diagnostic checks as formatted JSON."),
     ] = False,
+    cloud_container: Annotated[
+        bool | None,
+        typer.Option(
+            "--cloud-container/--no-cloud-container",
+            help="Use cloud-container mode (GitHub via `gh api` REST only).",
+        ),
+    ] = None,
 ) -> None:
     """Run diagnostic checks on git remote, forge CLI auth, agent CLI, and `.orchestack.toml`."""
     if not as_json:
@@ -970,7 +1030,7 @@ def doctor_cmd_entry(
         except OSError as exc:
             _exit_with_error(exc)
 
-    all_passed, checks = run_doctor_checks(repo_root=repo)
+    all_passed, checks = run_doctor_checks(repo_root=repo, cloud_container=cloud_container)
     if as_json:
         typer.echo(json.dumps({"ok": all_passed, "checks": checks}, indent=2))
         if not all_passed:

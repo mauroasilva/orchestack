@@ -146,6 +146,31 @@ def is_batch_shim(executable: str) -> bool:
     return is_windows() and Path(executable).suffix.lower() in _BATCH_SUFFIXES
 
 
+def https_proxy_endpoint() -> tuple[str, int] | None:
+    """Return `(host, port)` of the configured HTTPS proxy, or None when there is none.
+
+    Reads `HTTPS_PROXY` / `https_proxy`, then `ALL_PROXY` / `all_proxy`. Cloud containers
+    often allow outbound traffic only through such a proxy, so connectivity is checked by
+    reaching the proxy rather than public hosts.
+    """
+    from urllib.parse import urlsplit
+
+    for var in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        raw = (os.environ.get(var) or "").strip()
+        if not raw:
+            continue
+        parts = urlsplit(raw if "://" in raw else f"http://{raw}")
+        if not parts.hostname:
+            continue
+        try:
+            port = parts.port
+        except ValueError:
+            continue
+        default_port = 443 if parts.scheme == "https" else 80
+        return parts.hostname, port or default_port
+    return None
+
+
 def prompt_via_stdin() -> bool:
     """True when agent prompts should be piped through stdin instead of argv.
 
