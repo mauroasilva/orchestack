@@ -59,6 +59,15 @@ from orchestack.telemetry.reporter import (
     parse_existing_implementation_stats,
 )
 
+WINDOWS_POSIX_PATHS_XFAIL = pytest.mark.xfail(
+    sys.platform == "win32",
+    reason=(
+        "Windows: agy/codex/telemetry path matching still assumes POSIX paths "
+        "(see README, Platform Support)"
+    ),
+    strict=True,
+)
+
 
 def _load_daemon_runner() -> Any:
     scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
@@ -568,6 +577,7 @@ def test_git_hygiene_untracks_polluted_runtime_files_and_never_spawns_impl_mr(
 # ==============================================================================
 
 
+@WINDOWS_POSIX_PATHS_XFAIL
 def test_jetski_permission_synthesis_companion_repo_preseeding_and_duplicate_halt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

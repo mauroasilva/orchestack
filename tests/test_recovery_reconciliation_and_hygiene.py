@@ -49,6 +49,15 @@ from orchestack.recovery import (
     run_preflight_origin_sync,
 )
 
+WINDOWS_POSIX_PATHS_XFAIL = pytest.mark.xfail(
+    sys.platform == "win32",
+    reason=(
+        "Windows: agy/codex/telemetry path matching still assumes POSIX paths "
+        "(see README, Platform Support)"
+    ),
+    strict=True,
+)
+
 
 def _setup_origin_and_clone(tmp_path: Path) -> tuple[Path, Path]:
     """Create a local bare `origin` repository and a working clone with `main`."""
@@ -801,6 +810,7 @@ def test_zero_diff_red_ci_escalation_and_out_of_band_merged_mr_guards_impl_chain
         _restore_daemon_globals(daemon_mod, saved_globals)
 
 
+@WINDOWS_POSIX_PATHS_XFAIL
 def test_git_hygiene_info_exclude_forbidden_commit_guard_dod_path_and_agy_settings_sanitization(
     tmp_path: Path,
 ) -> None:

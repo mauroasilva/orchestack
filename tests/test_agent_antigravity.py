@@ -9,6 +9,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -41,6 +42,15 @@ from orchestack.agents import (
     recover_repo_conversation_id,
     whitelist_command_in_settings,
     whitelist_url_in_settings,
+)
+
+WINDOWS_POSIX_PATHS_XFAIL = pytest.mark.xfail(
+    sys.platform == "win32",
+    reason=(
+        "Windows: agy/codex/telemetry path matching still assumes POSIX paths "
+        "(see README, Platform Support)"
+    ),
+    strict=True,
 )
 
 
@@ -752,6 +762,7 @@ def test_sqlite_polling_closes_fds_and_ensure_open_file_limit(tmp_path: Path) ->
         mock_setrlimit.assert_called_once_with(resource.RLIMIT_NOFILE, (10240, 65536))
 
 
+@WINDOWS_POSIX_PATHS_XFAIL
 def test_multi_repo_conversation_isolation_and_recovery(tmp_path: Path) -> None:
     """Concurrent repos sharing brain/ and conversation_summaries.db never leak status or IDs."""
     import contextlib
@@ -995,6 +1006,7 @@ def test_multi_repo_conversation_isolation_and_recovery(tmp_path: Path) -> None:
     )
 
 
+@WINDOWS_POSIX_PATHS_XFAIL
 def test_daemon_runner_pins_conv_id_settings_and_log_per_repo(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

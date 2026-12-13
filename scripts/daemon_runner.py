@@ -4799,14 +4799,6 @@ def _interruptible_sleep(seconds: float) -> bool:
             time.sleep(0.5)
         return False
 
-    if is_windows():
-        # `select()` only accepts sockets on Windows, so poll the console instead.
-        try:
-            return bool(read_enter_key(seconds))
-        except (ImportError, OSError):
-            time.sleep(seconds)
-            return False
-
     start_time = time.time()
     while time.time() - start_time < seconds:
         remaining = seconds - (time.time() - start_time)
@@ -4823,6 +4815,12 @@ def _interruptible_sleep(seconds: float) -> bool:
                     return False
                 return True
         except (io.UnsupportedOperation, OSError):
+            if is_windows():
+                # `select()` only accepts sockets on Windows; poll the console instead.
+                try:
+                    return bool(read_enter_key(remaining))
+                except (ImportError, OSError):
+                    pass
             time.sleep(step)
     return False
 

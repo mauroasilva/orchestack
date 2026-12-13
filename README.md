@@ -39,7 +39,7 @@ Windows notes:
 
 - Install Claude Code with its native installer (`irm https://claude.ai/install.ps1 | iex`) or npm, and Codex with npm. Orchestack runs npm `.cmd` shims through Node directly and sends prompts on stdin, so long multi-line prompts are not mangled by `cmd.exe` or the 32,767-character command-line limit.
 - A Makefile `check` target is only auto-detected as the Definition of Done when `make` is installed. Without `make`, Orchestack falls back to `pytest`, `npm test`, `cargo test`, or `go test ./...`; set `check_cmd` in `.orchestack.toml` to choose explicitly.
-- Antigravity's automatic permission whitelisting writes POSIX-style path rules; on Windows, approve `agy` permissions manually if a session stops on a denial.
+- Known Windows gaps (tracked as expected failures in CI): code that matches file paths as POSIX strings does not yet handle `C:\...` paths. On Windows this affects Antigravity's automatic permission whitelisting and repo-scoped `agy` session lookup, Codex auto-whitelisting of directories outside the repository, and per-repository telemetry attribution. Approve such permissions manually if a session stops on a denial.
 
 ---
 

@@ -8,8 +8,10 @@ Windows and macOS paths are exercised on any host by patching `current_platform(
 
 from __future__ import annotations
 
+import base64
 import importlib
 import io
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -217,12 +219,18 @@ def test_spawn_argv_windows_other_batch_rejects_cmd_metacharacters(
             pc.spawn_argv([str(launcher), "-p", unsafe])
 
 
-def test_spawn_argv_windows_native_exe_resolves_bare_name(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_spawn_argv_windows_native_exe_is_left_alone(monkeypatch: pytest.MonkeyPatch) -> None:
     _as(monkeypatch, "win32")
     monkeypatch.setattr("shutil.which", lambda name: f"C:\\bin\\{name}.exe")
-    assert pc.spawn_argv(["codex", "exec", "a & b"]) == ["C:\\bin\\codex.exe", "exec", "a & b"]
+    cmd = ["codex", "exec", "a & b"]
+    assert pc.spawn_argv(cmd) == cmd
+
+
+def test_spawn_argv_windows_resolves_bare_batch_launcher(monkeypatch: pytest.MonkeyPatch) -> None:
+    _as(monkeypatch, "win32")
+    monkeypatch.setattr("shutil.which", lambda name: f"C:\\nodejs\\{name}.cmd")
+    # Not an npm cmd-shim (the file does not exist here), so the full path is used.
+    assert pc.spawn_argv(["npm", "test"]) == ["C:\\nodejs\\npm.cmd", "test"]
 
 
 def test_split_check_command(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -238,11 +246,13 @@ def test_split_check_command(monkeypatch: pytest.MonkeyPatch) -> None:
     _as(monkeypatch, "win32")
     monkeypatch.setattr("shutil.which", lambda name: f"C:\\bin\\{name}.exe")
     assert pc.split_check_command('python scripts\\check.py --name "two words"') == [
-        "C:\\bin\\python.exe",
+        "python",
         "scripts\\check.py",
         "--name",
         "two words",
     ]
+    monkeypatch.setattr("shutil.which", lambda name: f"C:\\nodejs\\{name}.cmd")
+    assert pc.split_check_command("npm test") == ["C:\\nodejs\\npm.cmd", "test"]
 
 
 # --- console input and output -------------------------------------------------------------
@@ -299,8 +309,10 @@ def test_ensure_utf8_stdio(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_notification_command_macos(monkeypatch: pytest.MonkeyPatch) -> None:
     _as(monkeypatch, "darwin")
-    cmd = pc.notification_command('CI "Green"', "Ready", subtitle="PR #42", sound="Hero")
-    assert cmd is not None
+    built = pc.notification_command('CI "Green"', "Ready", subtitle="PR #42", sound="Hero")
+    assert built is not None
+    cmd, env = built
+    assert env == {}
     assert cmd[:2] == ["osascript", "-e"]
     assert 'with title "CI \\"Green\\""' in cmd[2]
     assert 'subtitle "PR #42"' in cmd[2]
@@ -314,15 +326,13 @@ def test_notification_command_linux(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "shutil.which", lambda name: "/usr/bin/notify-send" if name == "notify-send" else None
     )
-    assert pc.notification_command("CI Green", "Ready", subtitle="PR #42") == [
-        "/usr/bin/notify-send",
-        "--app-name=Orchestack",
-        "CI Green",
-        "PR #42\nReady",
-    ]
+    assert pc.notification_command("CI Green", "Ready", subtitle="PR #42") == (
+        ["/usr/bin/notify-send", "--app-name=Orchestack", "CI Green", "PR #42\nReady"],
+        {},
+    )
 
 
-def test_notification_command_windows_passes_text_as_arguments(
+def test_notification_command_windows_keeps_text_out_of_powershell_code(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _as(monkeypatch, "win32")
@@ -330,13 +340,16 @@ def test_notification_command_windows_passes_text_as_arguments(
         "shutil.which", lambda name: "C:\\ps\\powershell.exe" if name == "powershell" else None
     )
     title, message = "CI $(Remove-Item x)", "Ready'; exit"
-    cmd = pc.notification_command(title, message, subtitle="PR #42")
-    assert cmd is not None
+    built = pc.notification_command(title, message, subtitle="PR #42")
+    assert built is not None
+    cmd, env = built
     assert cmd[0] == "C:\\ps\\powershell.exe"
-    assert cmd[-2:] == [title, f"PR #42: {message}"]
-    script = cmd[cmd.index("-Command") + 1]
-    assert title not in script
-    assert message not in script
+    assert cmd[-2] == "-EncodedCommand"
+    script = base64.b64decode(cmd[-1]).decode("utf-16-le")
+    assert script == pc._WINDOWS_TOAST_SCRIPT
+    assert "$env:ORCHESTACK_NOTIFY_TITLE" in script
+    assert all(title not in arg and message not in arg for arg in cmd)
+    assert env == {"ORCHESTACK_NOTIFY_TITLE": title, "ORCHESTACK_NOTIFY_BODY": f"PR #42: {message}"}
 
 
 def test_send_desktop_notification(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -349,6 +362,15 @@ def test_send_desktop_notification(monkeypatch: pytest.MonkeyPatch) -> None:
     with patch("subprocess.run", return_value=done) as mock_run:
         assert pc.send_desktop_notification("t", "m") is True
     assert mock_run.call_args.args[0][0] == "/usr/bin/notify-send"
+    assert mock_run.call_args.kwargs["env"] is None
+
+    _as(monkeypatch, "win32")
+    with patch("subprocess.run", return_value=done) as mock_run:
+        assert pc.send_desktop_notification("Title", "Body") is True
+    env = mock_run.call_args.kwargs["env"]
+    assert env["ORCHESTACK_NOTIFY_TITLE"] == "Title"
+    assert env["ORCHESTACK_NOTIFY_BODY"] == "Body"
+    assert os.environ.get("ORCHESTACK_NOTIFY_TITLE") is None
 
     with patch("subprocess.run", side_effect=OSError("boom")):
         assert pc.send_desktop_notification("t", "m") is False
@@ -429,11 +451,15 @@ def daemon_runner() -> Any:
     return importlib.import_module("daemon_runner")
 
 
-def test_interruptible_sleep_uses_console_polling_on_windows(
+def test_interruptible_sleep_falls_back_to_console_polling_on_windows(
     daemon_runner: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    def no_select(*_a: Any) -> Any:
+        raise OSError("select() only accepts sockets on Windows")
+
     _as(monkeypatch, "win32")
     monkeypatch.setattr(daemon_runner, "_is_stdin_interactive", lambda: True)
+    monkeypatch.setattr(daemon_runner.select, "select", no_select)
     monkeypatch.setattr(daemon_runner, "read_enter_key", lambda timeout: True)
     assert daemon_runner._interruptible_sleep(5) is True
 
@@ -441,8 +467,7 @@ def test_interruptible_sleep_uses_console_polling_on_windows(
         raise OSError("no console")
 
     monkeypatch.setattr(daemon_runner, "read_enter_key", no_console)
-    monkeypatch.setattr(daemon_runner.time, "sleep", lambda _s: None)
-    assert daemon_runner._interruptible_sleep(5) is False
+    assert daemon_runner._interruptible_sleep(0.2) is False
 
 
 def test_daemon_send_notification_never_raises(

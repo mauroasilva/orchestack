@@ -9,6 +9,7 @@ another operating system by monkeypatching that one function.
 
 from __future__ import annotations
 
+import base64
 import os
 import re
 import shlex
@@ -179,15 +180,17 @@ def npm_shim_target(shim: Path) -> list[str] | None:
 def spawn_argv(cmd: list[str]) -> list[str]:
     """Return the argv to launch `cmd` safely on this platform.
 
-    POSIX: unchanged. Windows: resolve bare names to their full path; run npm `.cmd` shims
-    through Node directly; for any other `.cmd`/`.bat`, refuse arguments that `cmd.exe`
-    would interpret (raises `UnsafeBatchArgumentError`).
+    POSIX and native Windows executables: unchanged. Windows `.cmd`/`.bat` launchers (which
+    CreateProcess cannot find from a bare name): npm shims run through Node directly; any
+    other launcher gets its full path, and arguments that `cmd.exe` would interpret are
+    refused (raises `UnsafeBatchArgumentError`).
     """
     if not is_windows() or not cmd:
         return cmd
     launcher = resolve_for_spawn(cmd[0])
     if Path(launcher).suffix.lower() not in _BATCH_SUFFIXES:
-        return [launcher, *cmd[1:]]
+        # CreateProcess finds `.exe`/`.com` files on PATH by itself; keep argv as given.
+        return cmd
     via_node = npm_shim_target(Path(launcher))
     if via_node is not None:
         return [*via_node, *cmd[1:]]
@@ -258,17 +261,38 @@ def read_enter_key(timeout: float) -> bool | None:
     return poll_console_for_enter(timeout, _windows_console())
 
 
+_WINDOWS_TOAST_SCRIPT = "\n".join(
+    [
+        "$ErrorActionPreference = 'Stop'",
+        "$null = [Windows.UI.Notifications.ToastNotificationManager, "
+        "Windows.UI.Notifications, ContentType = WindowsRuntime]",
+        "$kind = [Windows.UI.Notifications.ToastTemplateType]::ToastText02",
+        "$xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent($kind)",
+        "$text = $xml.GetElementsByTagName('text')",
+        "$null = $text.Item(0).AppendChild($xml.CreateTextNode($env:ORCHESTACK_NOTIFY_TITLE))",
+        "$null = $text.Item(1).AppendChild($xml.CreateTextNode($env:ORCHESTACK_NOTIFY_BODY))",
+        "$appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\"
+        "powershell.exe'",
+        "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)",
+        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId)"
+        ".Show($toast)",
+    ]
+)
+
+
 def notification_command(
     title: str,
     message: str,
     *,
     subtitle: str | None = None,
     sound: str | None = None,
-) -> list[str] | None:
-    """Build the desktop-notification command for this platform, or None if unsupported.
+) -> tuple[list[str], dict[str, str]] | None:
+    """Build `(argv, extra_env)` for a desktop notification, or None if unsupported.
 
-    macOS uses `osascript`, Linux uses `notify-send` (libnotify) and Windows uses a
-    PowerShell balloon tip. Arguments are passed as argv items, never through a shell.
+    macOS uses `osascript`, Linux uses `notify-send` (libnotify) and Windows shows a toast
+    through Windows PowerShell. On Windows the title and body travel in environment
+    variables and the fixed script is passed as `-EncodedCommand`, so no notification text
+    is ever parsed as PowerShell code.
     """
     if is_macos():
 
@@ -280,26 +304,21 @@ def notification_command(
             script += f' subtitle "{_esc(subtitle)}"'
         if sound:
             script += f' sound name "{_esc(sound)}"'
-        return ["osascript", "-e", script]
+        return ["osascript", "-e", script], {}
     if is_windows():
-        powershell = shutil.which("powershell") or shutil.which("pwsh")
+        # Windows PowerShell 5.1 (not pwsh 7) is the one that can load WinRT toast types.
+        powershell = shutil.which("powershell")
         if not powershell:
             return None
+        encoded = base64.b64encode(_WINDOWS_TOAST_SCRIPT.encode("utf-16-le")).decode("ascii")
+        argv = [powershell, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
         body = f"{subtitle}: {message}" if subtitle else message
-        # Title and body arrive as $args, so no value is ever parsed as PowerShell code.
-        script = (
-            "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing;"
-            "$n = New-Object System.Windows.Forms.NotifyIcon;"
-            "$n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true;"
-            "$n.ShowBalloonTip(5000, $args[0], $args[1], 'Info'); Start-Sleep -Seconds 6;"
-            "$n.Dispose()"
-        )
-        return [powershell, "-NoProfile", "-NonInteractive", "-Command", script, title, body]
+        return argv, {"ORCHESTACK_NOTIFY_TITLE": title, "ORCHESTACK_NOTIFY_BODY": body}
     notify_send = shutil.which("notify-send")
     if not notify_send:
         return None
     body = f"{subtitle}\n{message}" if subtitle else message
-    return [notify_send, "--app-name=Orchestack", title, body]
+    return [notify_send, "--app-name=Orchestack", title, body], {}
 
 
 def send_desktop_notification(
@@ -310,20 +329,20 @@ def send_desktop_notification(
     sound: str | None = None,
 ) -> bool:
     """Best-effort desktop notification; returns False when unsupported or when it fails."""
-    cmd = notification_command(title, message, subtitle=subtitle, sound=sound)
-    if cmd is None:
+    built = notification_command(title, message, subtitle=subtitle, sound=sound)
+    if built is None:
         return False
+    cmd, extra_env = built
+    env = {**os.environ, **extra_env} if extra_env else None
     try:
-        if is_windows():
-            # The balloon needs its process alive for a few seconds; do not block on it.
-            subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            return True
-        res = subprocess.run(cmd, capture_output=True, check=False, timeout=10)
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            check=False,
+            timeout=15,
+            env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if is_windows() else 0,
+        )
         return res.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
