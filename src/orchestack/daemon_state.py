@@ -416,7 +416,9 @@ def save_daemon_session_state(session_state_file: Path, state: DaemonSessionStat
     state.orchestack_version = ORCHESTACK_VERSION
     session_state_file.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = session_state_file.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(state.to_dict(), indent=2) + "\n", encoding="utf-8")
+    tmp_path.write_text(
+        json.dumps(state.to_dict(), indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
     tmp_path.replace(session_state_file)
 
 
@@ -1338,7 +1340,7 @@ def upsert_phase_daemon_metrics(metrics_file: Path, record: Mapping[str, Any]) -
         new_lines.append(json.dumps(payload))
 
     tmp_path = metrics_file.with_suffix(".jsonl.tmp")
-    tmp_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    tmp_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8", newline="\n")
     tmp_path.replace(metrics_file)
 
 
@@ -1456,6 +1458,8 @@ def has_unsynced_stats_against_branch(
                 cwd=repo_root,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
                 timeout=10,
             )

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -26,6 +27,15 @@ from orchestack.agents import (
     parse_codex_permission_denials,
     read_codex_log_slice,
     whitelist_codex_denial_in_config,
+)
+
+WINDOWS_POSIX_PATHS_XFAIL = pytest.mark.xfail(
+    sys.platform == "win32",
+    reason=(
+        "Windows: agy/codex/telemetry path matching still assumes POSIX paths "
+        "(see README, Platform Support)"
+    ),
+    strict=True,
 )
 
 
@@ -361,6 +371,7 @@ def test_codex_turn_scoped_sandbox_and_approval_denial_b2(tmp_path: Path) -> Non
     assert parsed[0].resource == "curl https://example.com"
 
 
+@WINDOWS_POSIX_PATHS_XFAIL
 def test_codex_whitelist_denial_updates_config_toml_and_flags(tmp_path: Path) -> None:
     """whitelist_denial writes <repo_root>/.codex/config.toml and updates resume flags."""
     agent = CodexAgent(repo_root=tmp_path)

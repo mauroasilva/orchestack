@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      UV_NO_SYNC: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync
+
+      # The same steps as `make check`, run directly because Windows runners may lack `make`.
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Format
+        run: uv run ruff format --check .
+
+      - name: Type check
+        run: uv run mypy --strict src tests
+
+      - name: Tests
+        shell: bash
+        run: |
+          deselect=()
+          if [ "$RUNNER_OS" != "macOS" ]; then
+            # Protected baseline test (docs/PROTOCOL.md §3.1) that asserts macOS `osascript`
+            # notifications; Linux and Windows notifications are covered by
+            # tests/test_platform_compat.py.
+            deselect+=(--deselect scripts/tests/test_daemon_runner.py::test_send_notification_invokes_osascript)
+          fi
+          uv run pytest "${deselect[@]}"

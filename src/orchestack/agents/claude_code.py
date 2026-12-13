@@ -25,6 +25,7 @@ from orchestack.agents.base import (
     HeartbeatInfo,
     PermissionDenial,
 )
+from orchestack.platform_compat import prompt_via_stdin, spawn_argv
 
 DEFAULT_CLAUDE_PROJECTS_DIR = Path.home() / ".claude" / "projects"
 
@@ -510,7 +511,7 @@ def whitelist_claude_denial_in_settings(
         if rule not in allow_list:
             allow_list.append(rule)
 
-        settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
         return True, rule
     except OSError:
         return False, rule
@@ -557,6 +558,8 @@ class ClaudeCodeAgent:
                 [resolved, "--version"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
                 timeout=5,
             )
@@ -570,9 +573,15 @@ class ClaudeCodeAgent:
         self,
         prompt: str,
         session_id: str | None = None,
+        *,
+        stdin_prompt: bool = False,
     ) -> list[str]:
-        """Construct the `claude -p ... --output-format stream-json --verbose` command."""
-        cmd = [self.claude_bin, "-p", prompt]
+        """Construct the `claude -p ... --output-format stream-json --verbose` command.
+
+        With `stdin_prompt`, the prompt is left out of argv; `claude -p` then reads it from
+        stdin (used on Windows, see `platform_compat.prompt_via_stdin()`).
+        """
+        cmd = [self.claude_bin, "-p"] if stdin_prompt else [self.claude_bin, "-p", prompt]
         if session_id:
             cmd.extend(["--resume", session_id])
         cmd.extend(["--output-format", "stream-json", "--verbose"])
@@ -597,15 +606,20 @@ class ClaudeCodeAgent:
         cli_log_offset = log_path.stat().st_size if log_path and log_path.exists() else 0
         turn_start_time = time.time()
 
-        cmd = self.build_command(prompt, session_id=session_id)
+        via_stdin = prompt_via_stdin()
+        cmd = spawn_argv(self.build_command(prompt, session_id=session_id, stdin_prompt=via_stdin))
+        run_kwargs: dict[str, Any] = {"input": prompt} if via_stdin else {}
         try:
             res = subprocess.run(
                 cmd,
                 cwd=repo_root,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
                 timeout=timeout,
+                **run_kwargs,
             )
             exit_code = res.returncode
             stdout = res.stdout or ""

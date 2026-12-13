@@ -35,6 +35,7 @@ from orchestack.forge.detect import (
     parse_git_remote,
 )
 from orchestack.git_hygiene import ensure_git_info_exclude
+from orchestack.platform_compat import ensure_utf8_stdio
 from orchestack.telemetry.reporter import (
     TelemetryReport,
     build_canonical_slug_map,
@@ -264,9 +265,9 @@ def init_repository(
             directory.mkdir(parents=True, exist_ok=True)
             gitkeep = directory / ".gitkeep"
             if not any(directory.iterdir()):
-                gitkeep.write_text("", encoding="utf-8")
+                gitkeep.write_text("", encoding="utf-8", newline="\n")
 
-        toml_path.write_text(toml_content, encoding="utf-8")
+        toml_path.write_text(toml_content, encoding="utf-8", newline="\n")
 
         existing_gitignore = ""
         if gitignore_path.is_file():
@@ -290,6 +291,7 @@ def init_repository(
             gitignore_path.write_text(
                 prefix + "\n".join(additions) + "\n",
                 encoding="utf-8",
+                newline="\n",
             )
 
         ensure_git_info_exclude(target_root)
@@ -514,6 +516,8 @@ def run_doctor_checks(
             cwd=target_root,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=5,
         )
@@ -576,6 +580,8 @@ def run_doctor_checks(
                     cwd=target_root,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=False,
                     timeout=10,
                 )
@@ -717,6 +723,7 @@ def main_callback(
     ] = False,
 ) -> None:
     """Orchestack CLI root callback supporting both subcommands and legacy daemon flags (`D11`)."""
+    ensure_utf8_stdio()
     if show_version:
         typer.echo(f"orchestack {__version__}")
         raise typer.Exit(0)
@@ -1068,7 +1075,7 @@ def telemetry_cmd_entry(
         out_path = output.expanduser().resolve()
         try:
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(rendered + "\n", encoding="utf-8")
+            out_path.write_text(rendered + "\n", encoding="utf-8", newline="\n")
         except OSError as exc:
             detail = exc.strerror or str(exc)
             _exit_with_error(OSError(f"Cannot write telemetry report to {out_path}: {detail}"))

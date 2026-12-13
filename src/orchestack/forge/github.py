@@ -21,6 +21,18 @@ from orchestack.recovery import (
 
 logger = logging.getLogger("orchestack.forge.github")
 
+# Bodies longer than this go to `gh` on stdin (`--body-file -`) instead of argv: Windows caps
+# a whole command line at 32,767 characters, while PR comments may reach 60,000 (`B4`).
+INLINE_BODY_MAX_CHARS = 8000
+
+
+def gh_body_args(body: str) -> tuple[list[str], str | None]:
+    """Return `(flags, stdin)` for a `gh` body: `--body <text>`, or `--body-file -` + stdin."""
+    if len(body) <= INLINE_BODY_MAX_CHARS:
+        return ["--body", body], None
+    return ["--body-file", "-"], body
+
+
 MAX_PR_COMMENT_LENGTH = 60000
 TRUNCATED_PR_COMMENT_PREFIX_LEN = 59900
 MAX_FAILED_LOG_CHARS = 12000
@@ -100,6 +112,8 @@ def _default_run_cmd(
         check=check,
         capture_output=capture_output,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         input=input,
         timeout=timeout,
     )
@@ -665,9 +679,12 @@ class GitHubForge:
         existing = self.get_pr_body(pr_number)
         if existing is not None and existing.strip() == body.strip():
             return True
+        body_args, body_stdin = gh_body_args(body)
+        stdin_kwargs: dict[str, Any] = {"input": body_stdin} if body_stdin is not None else {}
         res = self._run_cmd(
-            [self.gh_bin, "pr", "edit", str(pr_number), "--body", body],
+            [self.gh_bin, "pr", "edit", str(pr_number), *body_args],
             check=False,
+            **stdin_kwargs,
         )
         return res.returncode == 0
 
@@ -893,9 +910,12 @@ class GitHubForge:
     def post_pr_comment(self, pr_number: int, body: str) -> bool:
         """Post a comment to `pr_number`, truncating bodies over 60,000 chars (`B4`)."""
         safe_body = truncate_pr_comment(body)
+        body_args, body_stdin = gh_body_args(safe_body)
+        stdin_kwargs: dict[str, Any] = {"input": body_stdin} if body_stdin is not None else {}
         res = self._run_cmd(
-            [self.gh_bin, "pr", "comment", str(pr_number), "--body", safe_body],
+            [self.gh_bin, "pr", "comment", str(pr_number), *body_args],
             check=False,
+            **stdin_kwargs,
         )
         return res.returncode == 0
 

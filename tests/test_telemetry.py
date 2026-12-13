@@ -17,8 +17,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from orchestack.telemetry.reporter import (
     SessionTelemetry,
@@ -38,6 +41,15 @@ from orchestack.telemetry.reporter import (
     parse_codex_events_telemetry,
     parse_codex_session_file,
     parse_daemon_log_file,
+)
+
+WINDOWS_POSIX_PATHS_XFAIL = pytest.mark.xfail(
+    sys.platform == "win32",
+    reason=(
+        "Windows: agy/codex/telemetry path matching still assumes POSIX paths "
+        "(see README, Platform Support)"
+    ),
+    strict=True,
 )
 
 
@@ -408,6 +420,7 @@ def test_legacy_telemetry_helpers(tmp_path: Path) -> None:
     assert isinstance(by_prompt_dicts, dict)
 
 
+@WINDOWS_POSIX_PATHS_XFAIL
 def test_multi_repo_telemetry_and_stats_isolation(tmp_path: Path) -> None:
     """collect_multi_agent_telemetry and update_implementation_stats exclude foreign repos."""
     import contextlib

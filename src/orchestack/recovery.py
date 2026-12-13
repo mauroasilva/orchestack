@@ -82,6 +82,8 @@ def _default_run_cmd(
         check=check,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=30,
     )
 
@@ -890,7 +892,7 @@ def build_repair_context_pack(
     prompt_num = m_pnum.group(1) if m_pnum else None
     has_git = (repo_root / ".git").exists() or run_cmd_fn is not None
     try:
-        rel_prompt = str(prompt_path.resolve().relative_to(repo_root.resolve()))
+        rel_prompt = prompt_path.resolve().relative_to(repo_root.resolve()).as_posix()
     except Exception:
         rel_prompt = f"prompts/implemented/{prompt_path.name}"
 

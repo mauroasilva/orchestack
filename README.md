@@ -22,6 +22,24 @@ Point `orchestack` at any Git repository hosted on **GitHub** (`gh`) or **GitLab
    - **GitLab**: `glab auth login` (verify with `glab auth status`)
 3. **Coding Agent CLI** — At least one supported agent binary available on your `PATH`:
    - Google Antigravity (`agy`), Claude Code (`claude`), or OpenAI Codex (`codex`).
+   - Only the CLI for the agent you select (`--agent`) needs to be installed.
+
+### Platform Support
+
+Orchestack runs on **Linux**, **macOS**, and **Windows** (Python 3.12+ on each).
+
+| | Linux | macOS | Windows |
+| :--- | :--- | :--- | :--- |
+| Run the daemon | `uv run orchestack run ...` or `./scripts/run_daemon.sh` | same as Linux | `uv run orchestack run ...` or `scripts\run_daemon.ps1` |
+| Agent / forge CLI lookup | `PATH`, `~/.local/bin`, `/usr/local/bin`, `~/bin` | adds `/opt/homebrew/bin` | `PATH` (incl. `.exe`/`.cmd`), `%USERPROFILE%\.local\bin`, `%APPDATA%\npm`, Scoop shims, WinGet links |
+| Desktop notifications | `notify-send` (libnotify), if installed | `osascript` | PowerShell balloon tip |
+| Press Enter to re-check PRs | yes | yes | yes |
+
+Windows notes:
+
+- Install Claude Code with its native installer (`irm https://claude.ai/install.ps1 | iex`) or npm, and Codex with npm. Orchestack runs npm `.cmd` shims through Node directly and sends prompts on stdin, so long multi-line prompts are not mangled by `cmd.exe` or the 32,767-character command-line limit.
+- A Makefile `check` target is only auto-detected as the Definition of Done when `make` is installed. Without `make`, Orchestack falls back to `pytest`, `npm test`, `cargo test`, or `go test ./...`; set `check_cmd` in `.orchestack.toml` to choose explicitly.
+- Known Windows gaps (tracked as expected failures in CI): code that matches file paths as POSIX strings does not yet handle `C:\...` paths. On Windows this affects Antigravity's automatic permission whitelisting and repo-scoped `agy` session lookup, Codex auto-whitelisting of directories outside the repository, and per-repository telemetry attribution. Approve such permissions manually if a session stops on a denial.
 
 ---
 
@@ -126,10 +144,16 @@ uv run orchestack run --repo /path/to/target-repo
 uv run orchestack run --repo /path/to/target-repo --agent claude --forge github
 ```
 
-You can also launch the daemon via the convenience shell wrapper (which configures `PATH` and invokes `scripts/daemon_runner.py`):
+You can also launch the daemon via the convenience wrapper (which configures `PATH` and invokes `scripts/daemon_runner.py`):
 
 ```bash
 ./scripts/run_daemon.sh --repo /path/to/target-repo --agent agy
+```
+
+On Windows, use the PowerShell wrapper:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\run_daemon.ps1 --repo C:\path\to\target-repo --agent claude
 ```
 
 ---
@@ -162,6 +186,7 @@ provider = "auto"
 
 [agent]
 backend = "agy"
+# model = "..."  # optional; omit to use the agent CLI's own default model
 ```
 
 ### Subcommands
@@ -182,7 +207,7 @@ backend = "agy"
 - `--forge <auto|github|gitlab>` — Forge provider; `auto` detects from `origin` URL (`ORCHESTACK_FORGE`).
 - `--check-cmd "<cmd>"` — Definition-of-Done check command; auto-detects `make check`, `pytest`, `npm test`, `cargo test`, or `go test ./...` (`ORCHESTACK_CHECK_CMD`).
 - `--base-branch <name>` / `--branch-prefix <prefix>` — Base branch and feature branch prefix.
-- `--model <name>` / `--effort <low|medium|high|none>` — Override the agent model or reasoning effort.
+- `--model <name>` / `--effort <low|medium|high|none>` — Override the agent model or reasoning effort. Without `--model` (or `[agent] model` in `.orchestack.toml`), each agent CLI (`agy`, `claude`, `codex`) uses its own default model.
 - `--interval <seconds>` — Polling interval between PR/MR CI and review checks.
 - `--once` — Run a single cycle and exit.
 - `--dry-run` — Simulate the daemon loop without invoking the coding agent.

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -46,6 +47,15 @@ from orchestack.recovery import (
     format_security_findings_section,
     parse_security_report_json,
     run_preflight_origin_sync,
+)
+
+WINDOWS_POSIX_PATHS_XFAIL = pytest.mark.xfail(
+    sys.platform == "win32",
+    reason=(
+        "Windows: agy/codex/telemetry path matching still assumes POSIX paths "
+        "(see README, Platform Support)"
+    ),
+    strict=True,
 )
 
 
@@ -800,6 +810,7 @@ def test_zero_diff_red_ci_escalation_and_out_of_band_merged_mr_guards_impl_chain
         _restore_daemon_globals(daemon_mod, saved_globals)
 
 
+@WINDOWS_POSIX_PATHS_XFAIL
 def test_git_hygiene_info_exclude_forbidden_commit_guard_dod_path_and_agy_settings_sanitization(
     tmp_path: Path,
 ) -> None:
@@ -847,18 +858,21 @@ def test_git_hygiene_info_exclude_forbidden_commit_guard_dod_path_and_agy_settin
     assert "logs/pr_reviews.json" in exc_info.value.forbidden_paths
 
     # 3. Outer DoD PATH prepends repo-local .terraform.bin and .venv/bin
+    #    (`.venv/Scripts` on Windows), joined with the platform's PATH separator.
     tf_bin = repo / ".terraform.bin"
-    venv_bin = repo / ".venv" / "bin"
+    venv_bin = repo / ".venv" / ("Scripts" if sys.platform == "win32" else "bin")
     tf_bin.mkdir(parents=True)
     venv_bin.mkdir(parents=True)
+    sep = os.pathsep
+    base_path = sep.join(["/usr/bin", "/bin"])
 
-    dod_path = build_dod_path(repo, current_path="/usr/bin:/bin")
-    parts = dod_path.split(":")
+    dod_path = build_dod_path(repo, current_path=base_path)
+    parts = dod_path.split(sep)
     assert parts[0] == str(tf_bin)
     assert parts[1] == str(venv_bin)
-    dod_env = build_dod_env(repo, base_env={"PATH": "/usr/bin:/bin", "FOO": "bar"})
+    dod_env = build_dod_env(repo, base_env={"PATH": base_path, "FOO": "bar"})
     assert dod_env["FOO"] == "bar"
-    assert dod_env["PATH"].startswith(f"{tf_bin}:{venv_bin}:")
+    assert dod_env["PATH"].startswith(f"{tf_bin}{sep}{venv_bin}{sep}")
 
     # 4. Antigravity settings rule sanitization (UUIDs, scratch, pipes, -c, PR IDs, foreign)
     assert (
