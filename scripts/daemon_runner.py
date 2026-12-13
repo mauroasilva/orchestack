@@ -116,7 +116,10 @@ from orchestack.agents.antigravity import (  # noqa: E402
 from orchestack.agents.base import AgentBackend  # noqa: E402
 from orchestack.agents.claude_code import ClaudeCodeAgent  # noqa: E402
 from orchestack.agents.codex import CodexAgent  # noqa: E402
-from orchestack.agents.factory import create_agent_backend  # noqa: E402
+from orchestack.agents.factory import (  # noqa: E402
+    create_agent_backend,
+    normalize_agent_backend_name,
+)
 from orchestack.bootstrap import (  # noqa: E402
     PHASE_0000_FILENAME,
     RepoBootstrapState,
@@ -461,6 +464,64 @@ def get_agy_bin() -> str:
         )
         sys.exit(1)
     return agy
+
+
+_AGENT_CLI_INSTALL_HINTS: dict[str, str] = {
+    "claude": "npm install -g @anthropic-ai/claude-code",
+    "codex": "npm install -g @openai/codex",
+}
+
+
+def active_agent_backend_name() -> str:
+    """Return the normalized backend (`agy`, `claude`, `codex`) selected for this run.
+
+    Unknown or unset backends fall back to `agy`, matching the daemon's historical default.
+    """
+    if ACTIVE_CONFIG is None:
+        return "agy"
+    raw = ACTIVE_CONFIG.agent_backend or ACTIVE_CONFIG.agent_type or "agy"
+    try:
+        return normalize_agent_backend_name(raw)
+    except ValueError:
+        return "agy"
+
+
+def get_agent_bin(backend: str | None = None) -> str:
+    """Locate the CLI executable for the selected agent backend.
+
+    `agy` keeps its dedicated lookup (`get_agy_bin()`); `claude` and `codex` are looked up by
+    name so a run with `--agent claude` or `--agent codex` no longer requires `agy` installed.
+    """
+    name = backend or active_agent_backend_name()
+    if name == "agy":
+        return get_agy_bin()
+    extra = [
+        Path.home() / ".local" / "bin",
+        Path("/opt/homebrew/bin"),
+        Path("/usr/local/bin"),
+    ]
+    found = find_binary(name, extra)
+    if not found:
+        logger.error(
+            "Agent CLI (%r) not found in PATH or %s.\n"
+            "To install it, run:\n"
+            "  %s\n"
+            "Then re-run this script.",
+            name,
+            ", ".join(str(p) for p in extra),
+            _AGENT_CLI_INSTALL_HINTS.get(name, f"(install the {name!r} CLI)"),
+        )
+        sys.exit(1)
+    return found
+
+
+def default_model_for_backend(backend: str) -> str | None:
+    """Return the model to use when neither `--model` nor the config names one.
+
+    `DEFAULT_MODEL` is an Antigravity (Gemini) model slug, so it only applies to `agy`; the
+    `claude` and `codex` CLIs fall back to their own default model.
+    """
+    return DEFAULT_MODEL if backend == "agy" else None
 
 
 def send_notification(
@@ -2756,17 +2817,19 @@ def execute_prompt_session(
         )
 
     effective_backend = agent_backend
-    if effective_backend is None and ACTIVE_CONFIG is not None:
-        cfg_agent = (ACTIVE_CONFIG.agent_backend or ACTIVE_CONFIG.agent_type or "").lower()
-        if cfg_agent in {"claude", "claude-code", "claude_code", "codex", "openai-codex"}:
-            effective_backend = create_agent_backend(
-                ACTIVE_CONFIG,
-                model=model,
-                effort=effort,
-                agent_bin=agy_bin if Path(agy_bin).name in {"claude", "codex"} else None,
-                cli_log_path=log_file,
-                repo_root=REPO_ROOT,
-            )
+    if (
+        effective_backend is None
+        and ACTIVE_CONFIG is not None
+        and active_agent_backend_name() in {"claude", "codex"}
+    ):
+        effective_backend = create_agent_backend(
+            ACTIVE_CONFIG,
+            model=model,
+            effort=effort,
+            agent_bin=agy_bin if Path(agy_bin).name in {"claude", "codex"} else None,
+            cli_log_path=log_file,
+            repo_root=REPO_ROOT,
+        )
 
     if effective_backend is not None and isinstance(
         effective_backend, (ClaudeCodeAgent, CodexAgent)
@@ -5468,8 +5531,11 @@ def main() -> None:
     parser.add_argument(
         "--model",
         type=str,
-        default=DEFAULT_MODEL,
-        help=f"Model slug override to pass to agy (default: {DEFAULT_MODEL})",
+        default=None,
+        help=(
+            f"Model override for the coding agent (default: {DEFAULT_MODEL} for agy; "
+            "the CLI's own default for claude and codex)"
+        ),
     )
     parser.add_argument(
         "--effort",
@@ -5564,11 +5630,17 @@ def main() -> None:
         ):
             args.model = runtime_cfg.agent_model
 
+    backend_name = active_agent_backend_name()
+    if args.model is None:
+        args.model = default_model_for_backend(backend_name)
+
     is_gitlab = _is_gitlab_runtime()
     gh_bin = get_gh_bin()
+    # `agy_bin` holds the selected backend's CLI path (agy, claude, or codex);
+    # `execute_prompt_session()` passes a `claude`/`codex` path through to that backend.
     agy_bin = None
     if not args.dry_run:
-        agy_bin = get_agy_bin()
+        agy_bin = get_agent_bin(backend_name)
         initialize_baseline_permissions()
 
     logger.info("=== Blue Team Harness Daemon Started (Sandboxed) ===")
@@ -5577,7 +5649,8 @@ def main() -> None:
         logger.info("GitLab CLI        : %s", gh_bin)
     else:
         logger.info("GitHub CLI        : %s", gh_bin)
-    logger.info("Antigravity CLI   : %s", agy_bin or "(dry-run mode)")
+    logger.info("Agent backend     : %s", backend_name)
+    logger.info("Agent CLI         : %s", agy_bin or "(dry-run mode)")
     logger.info("Model             : %s", args.model or "(CLI default)")
     logger.info("Reasoning Effort  : %s", effort_val or "(none)")
     logger.info(
@@ -5751,7 +5824,9 @@ def main() -> None:
             action = "resume" if should_resume else f"checkout branch '{target_branch_name}'"
             logger.info("[DRY-RUN] Would %s", action)
             logger.info(
-                "[DRY-RUN] Would execute prompt '%s' with agy (--sandbox)", next_prompt.name
+                "[DRY-RUN] Would execute prompt '%s' with %s",
+                next_prompt.name,
+                "agy (--sandbox)" if backend_name == "agy" else backend_name,
             )
             logger.info("[DRY-RUN] Dry run simulation completed.")
             break
