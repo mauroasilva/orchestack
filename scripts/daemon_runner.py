@@ -24,8 +24,6 @@ import os
 import queue
 import re
 import select
-import shlex
-import shutil
 import socket
 import subprocess
 import sys
@@ -160,6 +158,7 @@ from orchestack.forge.github import (  # noqa: E402
 )
 from orchestack.forge.github import (  # noqa: E402
     GitHubForge,
+    gh_body_args,
     truncate_pr_comment,
 )
 from orchestack.forge.github import (  # noqa: E402
@@ -186,6 +185,18 @@ from orchestack.git_hygiene import (  # noqa: E402
     reset_stale_pr_mr_descriptions,
     safe_stage_workspace,
     unstage_excluded_commit_paths,
+)
+from orchestack.platform_compat import (  # noqa: E402
+    ensure_utf8_stdio,
+    executable_stem,
+    find_executable,
+    is_batch_shim,
+    is_macos,
+    is_windows,
+    read_enter_key,
+    send_desktop_notification,
+    split_check_command,
+    user_bin_dirs,
 )
 from orchestack.recovery import (  # noqa: E402
     PreFlightSyncResult,
@@ -230,6 +241,8 @@ _LAST_BACKEND_RESPONSE: str | None = None
 _LAST_BACKEND_SESSION_ID: str | None = None
 DAEMON_TAG = "🤖 **[BlueTeamHarness Daemon]**"
 DEFAULT_MAX_AUTO_HEAL_ATTEMPTS = 3
+# Kept as the documented Antigravity model slug; it is NOT applied as a default.
+# Without --model or [agent] model, each agent CLI uses its own default model.
 DEFAULT_MODEL = "gemini-3.8-flash-high"
 DEFAULT_EFFORT = "high"
 PROTECTED_PRECHECK_DIRS = ("tests/fixtures", "src", "docs")
@@ -405,71 +418,66 @@ def _ensure_open_file_limit(min_soft: int = 10240) -> None:
 
 
 def find_binary(name: str, extra_paths: list[Path] | None = None) -> str | None:
-    """Find executable in PATH or extra specified locations."""
-    found = shutil.which(name)
-    if found:
-        return found
-    if extra_paths:
-        for p in extra_paths:
-            candidate = p / name if p.is_dir() else p
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                return str(candidate)
-    return None
+    """Find executable in PATH or extra specified locations (`PATHEXT`-aware on Windows)."""
+    return find_executable(name, extra_paths)
+
+
+def _install_hint(tool: str) -> str:
+    """Return a platform-appropriate install command (or pointer) for `tool`."""
+    windows = is_windows()
+    macos = is_macos()
+    hints = {
+        "gh": "brew install gh"
+        if macos
+        else "winget install --id GitHub.cli"
+        if windows
+        else "see https://cli.github.com (your distribution's package)",
+        "glab": "brew install glab"
+        if macos
+        else "see https://gitlab.com/gitlab-org/cli#installation",
+        "agy": "install the Antigravity CLI for Windows and make sure `agy` is on PATH"
+        if windows
+        else "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        "claude": "npm install -g @anthropic-ai/claude-code",
+        "codex": "npm install -g @openai/codex",
+    }
+    return hints.get(tool, f"install the {tool!r} CLI and make sure it is on PATH")
 
 
 def get_gh_bin() -> str:
     """Locate the active forge CLI executable (`glab` for GitLab, `gh` for GitHub)."""
     if _is_gitlab_runtime():
         return get_glab_bin()
-    extra = [
-        Path("/opt/homebrew/bin"),
-        Path("/usr/local/bin"),
-        Path.home() / "bin",
-    ]
-    gh = find_binary("gh", extra)
+    gh = find_binary("gh", user_bin_dirs())
     if not gh:
-        logger.error("GitHub CLI ('gh') not found. Please install it with: brew install gh")
+        logger.error("GitHub CLI ('gh') not found. To install it: %s", _install_hint("gh"))
         sys.exit(1)
     return gh
 
 
 def get_glab_bin() -> str:
     """Locate the GitLab CLI executable."""
-    extra = [
-        Path("/opt/homebrew/bin"),
-        Path("/usr/local/bin"),
-        Path.home() / "bin",
-    ]
-    glab = find_binary("glab", extra)
+    glab = find_binary("glab", user_bin_dirs())
     if not glab:
-        logger.error("GitLab CLI ('glab') not found. Please install it with: brew install glab")
+        logger.error("GitLab CLI ('glab') not found. To install it: %s", _install_hint("glab"))
         sys.exit(1)
     return glab
 
 
 def get_agy_bin() -> str:
     """Locate the Antigravity CLI executable."""
-    extra = [
-        Path.home() / ".local" / "bin",
-        Path("/opt/homebrew/bin"),
-        Path("/usr/local/bin"),
-    ]
-    agy = find_binary("agy", extra)
+    agy = find_binary("agy", user_bin_dirs())
     if not agy:
         logger.error(
-            "Antigravity CLI ('agy') not found in PATH or ~/.local/bin/agy.\n"
-            "To install it, run:\n"
-            "  curl -fsSL https://antigravity.google/cli/install.sh | bash\n"
-            "Then re-run this script."
+            "Antigravity CLI ('agy') not found in PATH or %s.\n"
+            "To install it:\n"
+            "  %s\n"
+            "Then re-run this script.",
+            ", ".join(str(p) for p in user_bin_dirs()),
+            _install_hint("agy"),
         )
         sys.exit(1)
     return agy
-
-
-_AGENT_CLI_INSTALL_HINTS: dict[str, str] = {
-    "claude": "npm install -g @anthropic-ai/claude-code",
-    "codex": "npm install -g @openai/codex",
-}
 
 
 def active_agent_backend_name() -> str:
@@ -495,11 +503,7 @@ def get_agent_bin(backend: str | None = None) -> str:
     name = backend or active_agent_backend_name()
     if name == "agy":
         return get_agy_bin()
-    extra = [
-        Path.home() / ".local" / "bin",
-        Path("/opt/homebrew/bin"),
-        Path("/usr/local/bin"),
-    ]
+    extra = user_bin_dirs()
     found = find_binary(name, extra)
     if not found:
         logger.error(
@@ -509,19 +513,10 @@ def get_agent_bin(backend: str | None = None) -> str:
             "Then re-run this script.",
             name,
             ", ".join(str(p) for p in extra),
-            _AGENT_CLI_INSTALL_HINTS.get(name, f"(install the {name!r} CLI)"),
+            _install_hint(name),
         )
         sys.exit(1)
     return found
-
-
-def default_model_for_backend(backend: str) -> str | None:
-    """Return the model to use when neither `--model` nor the config names one.
-
-    `DEFAULT_MODEL` is an Antigravity (Gemini) model slug, so it only applies to `agy`; the
-    `claude` and `codex` CLIs fall back to their own default model.
-    """
-    return DEFAULT_MODEL if backend == "agy" else None
 
 
 def send_notification(
@@ -530,27 +525,13 @@ def send_notification(
     sound: str | None = "Glass",
     subtitle: str | None = None,
 ) -> bool:
-    """Send a lightweight desktop notification (macOS osascript) with optional sound alert."""
-    if sys.platform != "darwin":
-        return False
+    """Send a best-effort desktop notification.
+
+    macOS uses `osascript` (with `sound`), Linux uses `notify-send` when installed, and
+    Windows shows a PowerShell balloon tip. Returns False when unsupported or on failure.
+    """
     try:
-        clean_title = title.replace("\\", "\\\\").replace('"', '\\"')
-        clean_msg = message.replace("\\", "\\\\").replace('"', '\\"')
-        script = f'display notification "{clean_msg}" with title "{clean_title}"'
-        if subtitle:
-            clean_sub = subtitle.replace("\\", "\\\\").replace('"', '\\"')
-            script += f' subtitle "{clean_sub}"'
-        if sound:
-            clean_sound = sound.replace("\\", "\\\\").replace('"', '\\"')
-            script += f' sound name "{clean_sound}"'
-        res = subprocess.run(
-            ["osascript", "-e", script],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-        )
-        return res.returncode == 0
+        return send_desktop_notification(title, message, subtitle=subtitle, sound=sound)
     except Exception as e:
         logger.debug("Failed to dispatch desktop notification: %s", e)
         return False
@@ -1165,7 +1146,7 @@ def prompt_user_reconcile_end_of_queue_stats(
         else REPO_ROOT / "docs" / "IMPLEMENTATION_STATS.md"
     )
     stats_file.parent.mkdir(parents=True, exist_ok=True)
-    stats_file.write_text(rendered_stats_md, encoding="utf-8")
+    stats_file.write_text(rendered_stats_md, encoding="utf-8", newline="\n")
 
     committed, _ = _safe_stage_and_commit_branch(
         "docs(telemetry): reconcile implementation stats",
@@ -1798,6 +1779,11 @@ def run_cmd(
         "input": input,
         "timeout": timeout,
     }
+    if text:
+        # Decode git/forge/agent output as UTF-8 on every platform (Windows defaults to the
+        # ANSI code page, which cannot decode emoji or non-Latin text).
+        run_kwargs["encoding"] = "utf-8"
+        run_kwargs["errors"] = "replace"
     if env is not None:
         run_kwargs["env"] = dict(env)
     try:
@@ -1953,6 +1939,8 @@ def _resolve_runtime_forge_provider(
                 cwd=REPO_ROOT,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
                 timeout=5,
             )
@@ -1983,7 +1971,7 @@ def _is_gitlab_runtime(cli_bin: str | None = None) -> bool:
 def _make_gitlab_forge(glab_bin: str = "glab") -> GitLabForge:
     """Create a `GitLabForge` bound to active runtime callables and project metadata."""
     _, host, project_path = _resolve_runtime_forge_provider(glab_bin)
-    effective_bin = glab_bin if Path(glab_bin).name.lower() != "gh" else "glab"
+    effective_bin = glab_bin if executable_stem(glab_bin) != "gh" else "glab"
     return GitLabForge(
         repo_root=REPO_ROOT,
         glab_bin=effective_bin,
@@ -2006,15 +1994,18 @@ def _make_active_forge(cli_bin: str = "gh") -> GitHubForge | GitLabForge:
 def _update_pr_description_cmd(cli_bin: str, pr_number: int | str, body: str) -> None:
     """Update PR/MR description via `glab mr update` or `gh pr edit`."""
     if _is_gitlab_runtime(cli_bin):
-        effective_bin = cli_bin if Path(cli_bin).name.lower() != "gh" else "glab"
+        effective_bin = cli_bin if executable_stem(cli_bin) != "gh" else "glab"
         run_cmd(
             [effective_bin, "mr", "update", str(pr_number), "--description", body, "--yes"],
             check=False,
         )
     else:
+        body_args, body_stdin = gh_body_args(body)
+        stdin_kwargs: dict[str, Any] = {"input": body_stdin} if body_stdin is not None else {}
         run_cmd(
-            [cli_bin, "pr", "edit", str(pr_number), "--body", body],
+            [cli_bin, "pr", "edit", str(pr_number), *body_args],
             check=False,
+            **stdin_kwargs,
         )
 
 
@@ -2312,6 +2303,8 @@ def run_session_process(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
         )
 
@@ -2826,7 +2819,7 @@ def execute_prompt_session(
             ACTIVE_CONFIG,
             model=model,
             effort=effort,
-            agent_bin=agy_bin if Path(agy_bin).name in {"claude", "codex"} else None,
+            agent_bin=agy_bin if executable_stem(agy_bin) in {"claude", "codex"} else None,
             cli_log_path=log_file,
             repo_root=REPO_ROOT,
         )
@@ -3525,7 +3518,7 @@ def check_definition_of_done(
         logger.info("Skipping verification command (check_cmd=%r).", check_cmd)
         return True, ""
 
-    cmd_parts = shlex.split(cmd_str)
+    cmd_parts = split_check_command(cmd_str)
     logger.info("Running Definition of Done checks: '%s' (safety timeout: 10m)...", cmd_str)
     dod_env = build_dod_env(target_dod_cwd)
     if config is not None and config.repo_root != REPO_ROOT:
@@ -3992,7 +3985,7 @@ def save_pr_tracking_data(pr_number: int | str, tracking_data: dict[str, Any]) -
     existing["last_updated"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     data[pr_key] = existing
     try:
-        PR_REVIEWS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        PR_REVIEWS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8", newline="\n")
     except Exception as e:
         logger.warning("Could not save %s: %s", PR_REVIEWS_FILE, e)
 
@@ -4806,6 +4799,14 @@ def _interruptible_sleep(seconds: float) -> bool:
             time.sleep(0.5)
         return False
 
+    if is_windows():
+        # `select()` only accepts sockets on Windows, so poll the console instead.
+        try:
+            return bool(read_enter_key(seconds))
+        except (ImportError, OSError):
+            time.sleep(seconds)
+            return False
+
     start_time = time.time()
     while time.time() - start_time < seconds:
         remaining = seconds - (time.time() - start_time)
@@ -5533,8 +5534,8 @@ def main() -> None:
         type=str,
         default=None,
         help=(
-            f"Model override for the coding agent (default: {DEFAULT_MODEL} for agy; "
-            "the CLI's own default for claude and codex)"
+            "Model override for the coding agent (default: the agent CLI's own default "
+            "model, unless .orchestack.toml sets [agent] model)"
         ),
     )
     parser.add_argument(
@@ -5565,6 +5566,7 @@ def main() -> None:
         help="Simulate PR detection, git sync, and prompt selection without executing agy.",
     )
     args = parser.parse_args()
+    ensure_utf8_stdio()
     effort_val = None if args.effort == "none" else args.effort
     explicit_effort_cli = any(
         arg == "--effort" or arg.startswith("--effort=") for arg in sys.argv[1:]
@@ -5630,9 +5632,9 @@ def main() -> None:
         ):
             args.model = runtime_cfg.agent_model
 
+    # No --model and no configured model means no --model flag: agy, claude and codex
+    # each fall back to their own CLI's default model.
     backend_name = active_agent_backend_name()
-    if args.model is None:
-        args.model = default_model_for_backend(backend_name)
 
     is_gitlab = _is_gitlab_runtime()
     gh_bin = get_gh_bin()
@@ -5641,6 +5643,12 @@ def main() -> None:
     agy_bin = None
     if not args.dry_run:
         agy_bin = get_agent_bin(backend_name)
+        if backend_name == "agy" and is_batch_shim(agy_bin):
+            logger.warning(
+                "agy resolves to a .cmd/.bat launcher (%s); cmd.exe may truncate multi-line "
+                "prompts passed as arguments. Prefer a native agy.exe install on Windows.",
+                agy_bin,
+            )
         initialize_baseline_permissions()
 
     logger.info("=== Blue Team Harness Daemon Started (Sandboxed) ===")

@@ -126,6 +126,8 @@ def ensure_base_branch_initialized(
             cwd=resolved_root,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=check,
         )
 
@@ -138,7 +140,9 @@ def ensure_base_branch_initialized(
     if getattr(head_res, "returncode", 0) != 0:
         gitignore_path = resolved_root / ".gitignore"
         if not gitignore_path.is_file():
-            gitignore_path.write_text(".daemon/\ndocs/PR_DESCRIPTION.md\n", encoding="utf-8")
+            gitignore_path.write_text(
+                ".daemon/\ndocs/PR_DESCRIPTION.md\n", encoding="utf-8", newline="\n"
+            )
         runner(["git", "checkout", "-B", base_branch], check=False)
         runner(["git", "add", ".gitignore"], check=False)
         runner(
@@ -226,6 +230,7 @@ def scaffold_phase_0000_prompt(
         )
         + "\n",
         encoding="utf-8",
+        newline="\n",
     )
 
     prompt_path = queued_dir / PHASE_0000_FILENAME
@@ -324,7 +329,7 @@ def scaffold_phase_0000_prompt(
         "and generated prompt queue.",
         "",
     ]
-    prompt_path.write_text("\n".join(prompt_lines), encoding="utf-8")
+    prompt_path.write_text("\n".join(prompt_lines), encoding="utf-8", newline="\n")
     return prompt_path
 
 

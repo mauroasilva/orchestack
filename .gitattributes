@@ -1,0 +1,3 @@
+# Keep LF line endings on every OS (Windows checkouts included), so ruff, the tests
+# and scripts/run_daemon.sh see the same bytes everywhere.
+* text=auto eol=lf

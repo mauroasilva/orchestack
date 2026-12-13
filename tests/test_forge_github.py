@@ -506,11 +506,16 @@ def test_truncate_pr_comment_and_post_pr_comment(tmp_path: Path) -> None:
     assert truncated.endswith("\n\n... (truncated)")
 
     posted_bodies: list[str] = []
+    posted_cmds: list[list[str]] = []
 
     def mock_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if cmd[:3] == ["gh", "pr", "comment"]:
-            body_idx = cmd.index("--body") + 1
-            posted_bodies.append(cmd[body_idx])
+            posted_cmds.append(cmd)
+            if "--body" in cmd:
+                posted_bodies.append(cmd[cmd.index("--body") + 1])
+            else:
+                assert cmd[cmd.index("--body-file") + 1] == "-"
+                posted_bodies.append(kwargs["input"])
             return _proc(0)
         return _proc(1)
 
@@ -518,6 +523,13 @@ def test_truncate_pr_comment_and_post_pr_comment(tmp_path: Path) -> None:
     assert forge.post_pr_comment(42, oversized_msg) is True
     assert len(posted_bodies) == 1
     assert posted_bodies[0] == truncated
+    # Long bodies go through stdin: Windows caps a whole command line at 32,767 characters.
+    assert "--body" not in posted_cmds[0]
+    assert truncated not in posted_cmds[0]
+
+    assert forge.post_pr_comment(43, short_msg) is True
+    assert posted_cmds[1] == ["gh", "pr", "comment", "43", "--body", short_msg]
+    assert posted_bodies[1] == short_msg
 
 
 def test_merge_pr_methods_and_branch_deletion(tmp_path: Path) -> None:

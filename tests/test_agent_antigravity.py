@@ -737,6 +737,11 @@ def test_sqlite_polling_closes_fds_and_ensure_open_file_limit(tmp_path: Path) ->
         sys.path.insert(0, str(scripts_dir))
     daemon_mod: Any = importlib.import_module("daemon_runner")
 
+    if sys.platform == "win32":
+        # No `resource` module (RLIMIT_NOFILE) on Windows; the daemon skips the limit there.
+        daemon_mod._ensure_open_file_limit(10240)
+        return
+
     import resource
 
     with (

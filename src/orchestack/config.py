@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -59,6 +60,8 @@ def detect_base_branch(repo_root: Path) -> str:
             cwd=repo_root,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=5,
         )
@@ -84,6 +87,8 @@ def detect_base_branch(repo_root: Path) -> str:
                 cwd=repo_root,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
                 timeout=5,
             )
@@ -96,8 +101,13 @@ def detect_base_branch(repo_root: Path) -> str:
 
 
 def detect_check_cmd(repo_root: Path) -> str:
-    """Auto-detect the verification command for the target repository."""
-    for name in _MAKEFILE_NAMES:
+    """Auto-detect the verification command for the target repository.
+
+    A Makefile `check` target is only used when `make` is installed (often not the case on
+    Windows); otherwise detection falls through to the project-type defaults below.
+    """
+    has_make = shutil.which("make") is not None
+    for name in _MAKEFILE_NAMES if has_make else ():
         makefile = repo_root / name
         if makefile.is_file():
             try:

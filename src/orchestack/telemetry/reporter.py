@@ -2691,5 +2691,5 @@ def update_implementation_stats(
         slug_map=slug_map,
     )
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    target_path.write_text(markdown, encoding="utf-8")
+    target_path.write_text(markdown, encoding="utf-8", newline="\n")
     return target_path

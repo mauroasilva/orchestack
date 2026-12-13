@@ -13,6 +13,8 @@ import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
+from orchestack.platform_compat import is_windows, user_bin_dirs
+
 logger = logging.getLogger("orchestack.git_hygiene")
 
 FORBIDDEN_COMMIT_DIR_PREFIXES: tuple[str, ...] = (".daemon", "logs")
@@ -61,6 +63,8 @@ def _default_run_git(
         check=check,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=30,
     )
 
@@ -143,6 +147,7 @@ def ensure_git_info_exclude(
         exclude_file.write_text(
             prefix + header + "\n".join(additions) + "\n",
             encoding="utf-8",
+            newline="\n",
         )
         return True
     except OSError as exc:
@@ -514,13 +519,22 @@ def build_dod_path(
     raw_path = os.environ.get("PATH", "") if current_path is None else current_path
     resolved_home = Path.home() if home_dir is None else home_dir
 
-    preferred_dirs = [
-        repo_root / ".terraform.bin",
-        repo_root / ".venv" / "bin",
-        Path("/opt/homebrew/bin"),
-        Path("/usr/local/bin"),
-        resolved_home / ".local" / "bin",
-    ]
+    if is_windows():
+        # Windows virtualenvs keep their executables in `Scripts`, not `bin`.
+        preferred_dirs = [
+            repo_root / ".terraform.bin",
+            repo_root / ".venv" / "Scripts",
+            resolved_home / ".local" / "bin",
+            *user_bin_dirs(),
+        ]
+    else:
+        preferred_dirs = [
+            repo_root / ".terraform.bin",
+            repo_root / ".venv" / "bin",
+            Path("/opt/homebrew/bin"),
+            Path("/usr/local/bin"),
+            resolved_home / ".local" / "bin",
+        ]
 
     ordered: list[str] = []
     seen: set[str] = set()

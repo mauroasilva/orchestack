@@ -26,6 +26,7 @@ from orchestack.agents.base import (
     HeartbeatInfo,
     PermissionDenial,
 )
+from orchestack.platform_compat import prompt_via_stdin, spawn_argv
 
 DEFAULT_CODEX_SESSIONS_DIR = Path.home() / ".codex" / "sessions"
 
@@ -468,7 +469,7 @@ def whitelist_codex_denial_in_config(
         if writable_roots:
             data["writable_roots"] = writable_roots
 
-        config_path.write_text(_serialize_codex_toml(data), encoding="utf-8")
+        config_path.write_text(_serialize_codex_toml(data), encoding="utf-8", newline="\n")
         return True, added_dir
     except OSError:
         return False, None
@@ -521,6 +522,8 @@ class CodexAgent:
                 [resolved, "--version"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
                 timeout=5,
             )
@@ -535,13 +538,20 @@ class CodexAgent:
         prompt: str,
         session_id: str | None = None,
         repo_root: Path | None = None,
+        *,
+        stdin_prompt: bool = False,
     ) -> list[str]:
-        """Construct `codex exec` or `codex exec resume` CLI arguments."""
+        """Construct `codex exec` or `codex exec resume` CLI arguments.
+
+        With `stdin_prompt`, the prompt argument is `-` and codex reads the prompt from stdin
+        (used on Windows, see `platform_compat.prompt_via_stdin()`).
+        """
         target_root = repo_root or self.repo_root or Path.cwd()
+        prompt_arg = "-" if stdin_prompt else prompt
         if session_id:
-            cmd = [self.codex_bin, "exec", "resume", session_id, prompt, "--json"]
+            cmd = [self.codex_bin, "exec", "resume", session_id, prompt_arg, "--json"]
         else:
-            cmd = [self.codex_bin, "exec", prompt, "--json", "-C", str(target_root)]
+            cmd = [self.codex_bin, "exec", prompt_arg, "--json", "-C", str(target_root)]
 
         if self.sandbox_mode:
             cmd.extend(["--sandbox", self.sandbox_mode])
@@ -572,15 +582,24 @@ class CodexAgent:
         cli_log_offset = log_path.stat().st_size if log_path and log_path.exists() else 0
         turn_start_time = time.time()
 
-        cmd = self.build_command(prompt, session_id=session_id, repo_root=repo_root)
+        via_stdin = prompt_via_stdin()
+        cmd = spawn_argv(
+            self.build_command(
+                prompt, session_id=session_id, repo_root=repo_root, stdin_prompt=via_stdin
+            )
+        )
+        run_kwargs: dict[str, Any] = {"input": prompt} if via_stdin else {}
         try:
             res = subprocess.run(
                 cmd,
                 cwd=repo_root,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
                 timeout=timeout,
+                **run_kwargs,
             )
             exit_code = res.returncode
             stdout = res.stdout or ""

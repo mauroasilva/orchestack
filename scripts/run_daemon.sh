@@ -102,7 +102,7 @@ done
 
 echo "=================================================="
 echo " Starting Orchestack Autonomous Daemon            "
-echo " Model: gemini-3.8-flash-high (Reasoning: High)   "
+echo " Model: agent CLI default unless --model is given "
 echo "=================================================="
 
 # Check for uv / python3

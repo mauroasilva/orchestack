@@ -144,12 +144,6 @@ def test_get_agent_bin_keeps_agy_lookup_for_agy(
     assert daemon_runner.get_agent_bin("agy") == "/fake/bin/agy"
 
 
-def test_default_model_only_applies_to_agy(daemon_runner: Any) -> None:
-    assert daemon_runner.default_model_for_backend("agy") == daemon_runner.DEFAULT_MODEL
-    assert daemon_runner.default_model_for_backend("claude") is None
-    assert daemon_runner.default_model_for_backend("codex") is None
-
-
 def _patch_main_startup(
     daemon_runner: Any,
     monkeypatch: pytest.MonkeyPatch,
@@ -227,7 +221,7 @@ def test_main_with_agent_claude_passes_explicit_model(
     assert calls[0]["model"] == "claude-opus-5-5"
 
 
-def test_main_with_agy_keeps_agy_cli_and_gemini_default_model(
+def test_main_with_agy_uses_agy_cli_and_its_own_default_model(
     daemon_runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     repo, prompt = _make_repo(tmp_path)
@@ -242,7 +236,38 @@ def test_main_with_agy_keeps_agy_cli_and_gemini_default_model(
         daemon_runner.main()
 
     assert calls[0]["agy_bin"] == "/fake/bin/agy"
-    assert calls[0]["model"] == daemon_runner.DEFAULT_MODEL
+    assert calls[0]["model"] is None
+
+
+@pytest.mark.parametrize("backend", ["agy", "claude", "codex"])
+def test_main_uses_model_from_orchestack_toml(
+    daemon_runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend: str
+) -> None:
+    repo, prompt = _make_repo(tmp_path)
+    (repo / ".orchestack.toml").write_text(
+        f'[agent]\nbackend = "{backend}"\nmodel = "configured-model"\n', encoding="utf-8"
+    )
+    calls: list[dict[str, Any]] = []
+    _patch_main_startup(daemon_runner, monkeypatch, prompt, calls)
+    monkeypatch.setattr(daemon_runner, "get_agy_bin", lambda: "/fake/bin/agy")
+    monkeypatch.setattr(
+        daemon_runner,
+        "find_binary",
+        _fake_find_binary({"claude": "/fake/bin/claude", "codex": "/fake/bin/codex"}),
+    )
+    monkeypatch.setattr(sys, "argv", ["daemon_runner.py", "--repo", str(repo), "--once"])
+
+    with pytest.raises(_StopAfterSession):
+        daemon_runner.main()
+
+    assert calls[0]["agy_bin"] == f"/fake/bin/{backend}"
+    assert calls[0]["model"] == "configured-model"
+
+
+def test_antigravity_agent_defaults_to_cli_model() -> None:
+    from orchestack.agents.antigravity import AntigravityAgent
+
+    assert AntigravityAgent().model is None
 
 
 def test_dry_run_reports_selected_backend(
@@ -269,3 +294,27 @@ def test_dry_run_reports_selected_backend(
     assert "Model             : (CLI default)" in caplog.text
     assert "Would execute prompt '0001-example.md' with claude" in caplog.text
     assert "gemini" not in caplog.text
+
+
+def test_dry_run_with_agy_does_not_force_a_model(
+    daemon_runner: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    repo, prompt = _make_repo(tmp_path)
+    monkeypatch.setattr(daemon_runner, "get_gh_bin", lambda: "gh")
+    monkeypatch.setattr(daemon_runner, "get_open_prs", lambda *_a, **_kw: [])
+    monkeypatch.setattr(daemon_runner, "get_next_prompt", lambda: prompt)
+    monkeypatch.setattr(daemon_runner, "get_current_branch", lambda: "main")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["daemon_runner.py", "--repo", str(repo), "--agent", "agy", "--dry-run", "--once"],
+    )
+
+    with caplog.at_level(logging.INFO):
+        daemon_runner.main()
+
+    assert "Model             : (CLI default)" in caplog.text
+    assert "with agy (--sandbox)" in caplog.text

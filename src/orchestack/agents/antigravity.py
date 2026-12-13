@@ -30,6 +30,8 @@ from orchestack.agents.base import (
 
 logger = logging.getLogger("bth-daemon")
 
+# Kept as the documented Antigravity model slug; it is NOT applied as a default.
+# Without --model or [agent] model, each agent CLI uses its own default model.
 DEFAULT_MODEL = "gemini-3.8-flash-high"
 DEFAULT_EFFORT = "high"
 
@@ -827,7 +829,7 @@ def save_repo_session_id(
     try:
         session_state_file.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = session_state_file.with_suffix(".json.tmp")
-        tmp_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        tmp_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8", newline="\n")
         tmp_path.replace(session_state_file)
     except OSError as exc:
         logger.debug("Could not persist session state to %s: %s", session_state_file, exc)
@@ -980,7 +982,7 @@ def recover_all_repo_sessions(
         with contextlib.suppress(OSError):
             session_state_file.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = session_state_file.with_suffix(".json.tmp")
-            tmp_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+            tmp_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8", newline="\n")
             tmp_path.replace(session_state_file)
 
     return recovered
@@ -2751,7 +2753,7 @@ def sanitize_agy_settings_file(
 
     try:
         tmp_path = settings_file.with_suffix(".json.tmp")
-        tmp_path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+        tmp_path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8", newline="\n")
         tmp_path.replace(settings_file)
     except OSError as exc:
         logger.debug("Could not write sanitized settings to %s: %s", settings_file, exc)
@@ -2932,7 +2934,7 @@ def initialize_baseline_permissions(
                 deny_list.append(rule)
 
         resolved_settings.parent.mkdir(parents=True, exist_ok=True)
-        resolved_settings.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        resolved_settings.write_text(json.dumps(data, indent=2), encoding="utf-8", newline="\n")
         logger.info("Initialized least-privilege permissions in %s", resolved_settings)
     except Exception as e:
         logger.warning("Could not initialize permissions in settings.json: %s", e)
@@ -3021,7 +3023,7 @@ def add_allowed_rules(
                     logger.info("[+] Whitelisted rule: %s", rule)
 
         resolved_settings.parent.mkdir(parents=True, exist_ok=True)
-        resolved_settings.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        resolved_settings.write_text(json.dumps(data, indent=2), encoding="utf-8", newline="\n")
     except Exception as e:
         logger.error("Failed to write rule to settings.json: %s", e)
     return added
@@ -3094,7 +3096,17 @@ def build_read_file_allow_rules(
 
     rules: list[str] = []
     if directory_scope:
-        if cleaned.startswith(("/private/tmp/", "/tmp/")):
+        # Configured companion repos and enclosing git repos win over the generic temp-dir
+        # scoping: on Linux, workspaces often live under /tmp (macOS keeps them under
+        # /private/var/folders), and they must still be scoped to their repository root.
+        companion_or_git_root = resolve_companion_or_git_repo_root(
+            cleaned,
+            repo_root=repo_root,
+            companion_repos=companion_repos,
+        )
+        if companion_or_git_root is not None:
+            base_dir = str(companion_or_git_root)
+        elif cleaned.startswith(("/private/tmp/", "/tmp/")):
             rel = cleaned.removeprefix("/private/tmp/").removeprefix("/tmp/").strip("/")
             parts = [seg for seg in rel.split("/") if seg]
             if len(parts) >= 2 or (len(parts) == 1 and cleaned.endswith("/")):
@@ -3110,20 +3122,12 @@ def build_read_file_allow_rules(
             else:
                 base_dir = "/private/tmp"
         else:
-            companion_or_git_root = resolve_companion_or_git_repo_root(
-                cleaned,
-                repo_root=repo_root,
-                companion_repos=companion_repos,
-            )
-            if companion_or_git_root is not None:
-                base_dir = str(companion_or_git_root)
-            else:
-                p = Path(cleaned.rstrip("/"))
-                is_dir = cleaned.endswith("/")
-                if not is_dir:
-                    with contextlib.suppress(OSError):
-                        is_dir = p.is_dir()
-                base_dir = str(p if is_dir else p.parent)
+            p = Path(cleaned.rstrip("/"))
+            is_dir = cleaned.endswith("/")
+            if not is_dir:
+                with contextlib.suppress(OSError):
+                    is_dir = p.is_dir()
+            base_dir = str(p if is_dir else p.parent)
 
         for alias in _expand_tmp_path_aliases(base_dir.rstrip("/")):
             for candidate in (f"read_file({alias})", f"read_file({alias}/)"):
@@ -3275,7 +3279,7 @@ class AntigravityAgent(AgentBackend):
         self,
         *,
         agy_bin: str = "agy",
-        model: str | None = DEFAULT_MODEL,
+        model: str | None = None,
         effort: str | None = DEFAULT_EFFORT,
         cli_dir: Path | None = None,
         brain_dir: Path | None = None,
@@ -3365,6 +3369,8 @@ class AntigravityAgent(AgentBackend):
                 check=False,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
             )
             exit_code = proc.returncode

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -120,7 +121,13 @@ def test_detect_base_branch_fallback_on_oserror(tmp_path: Path) -> None:
         assert detect_base_branch(tmp_path) == "main"
 
 
-def test_detect_check_cmd_precedence(tmp_path: Path) -> None:
+def test_detect_check_cmd_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real_which = shutil.which
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name, *a, **kw: "/usr/bin/make" if name == "make" else real_which(name, *a, **kw),
+    )
     # Empty directory -> "true"
     assert detect_check_cmd(tmp_path) == "true"
 
@@ -147,6 +154,12 @@ def test_detect_check_cmd_precedence(tmp_path: Path) -> None:
     # Makefile with check target -> "make check"
     (tmp_path / "Makefile").write_text("check:\n\tpytest\n", encoding="utf-8")
     assert detect_check_cmd(tmp_path) == "make check"
+
+    # ...but only when `make` is installed (often missing on Windows)
+    monkeypatch.setattr(
+        shutil, "which", lambda name, *a, **kw: None if name == "make" else real_which(name)
+    )
+    assert detect_check_cmd(tmp_path) == "pytest"
 
 
 def test_load_repo_config_from_orchestack_toml(tmp_path: Path) -> None:
