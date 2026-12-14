@@ -23,6 +23,8 @@ from orchestack.cli import app
 from orchestack.config import RepoConfig, load_repo_config
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+ROOT = Path("/r")
+ROOT_STR = str(ROOT)  # "\\r" on Windows
 
 # Long flags of `codex exec --help` and `codex exec resume --help` in codex-cli 0.177.4.
 CODEX_EXEC_FLAGS = frozenset(
@@ -87,24 +89,24 @@ def test_claude_skips_permissions_only_when_unsandboxed() -> None:
 
 
 def test_codex_unknown_cli_keeps_historical_flags() -> None:
-    agent = CodexAgent(codex_bin="codex", repo_root=Path("/r"), add_dirs=["/x"])
-    assert agent.build_command("P", repo_root=Path("/r")) == [
-        "codex", "exec", "P", "--json", "-C", "/r", "--full-auto", "--add-dir", "/x",
+    agent = CodexAgent(codex_bin="codex", repo_root=ROOT, add_dirs=["/x"])
+    assert agent.build_command("P", repo_root=ROOT) == [
+        "codex", "exec", "P", "--json", "-C", ROOT_STR, "--full-auto", "--add-dir", "/x",
     ]  # fmt: skip
-    assert agent.build_command("P", session_id="T", repo_root=Path("/r")) == [
+    assert agent.build_command("P", session_id="T", repo_root=ROOT) == [
         "codex", "exec", "resume", "T", "P", "--json", "--full-auto", "--add-dir", "/x",
     ]  # fmt: skip
 
 
 def test_codex_new_cli_uses_approve_for_me_and_config_on_resume() -> None:
-    agent = CodexAgent(codex_bin="codex", repo_root=Path("/r"), model="m", add_dirs=["/x", "/y"])
-    new = agent.build_command("P", repo_root=Path("/r"), supported_flags=CODEX_EXEC_FLAGS)
+    agent = CodexAgent(codex_bin="codex", repo_root=ROOT, model="m", add_dirs=["/x", "/y"])
+    new = agent.build_command("P", repo_root=ROOT, supported_flags=CODEX_EXEC_FLAGS)
     assert new == [
-        "codex", "exec", "P", "--json", "-C", "/r", "--approve-for-me", "--model", "m",
+        "codex", "exec", "P", "--json", "-C", ROOT_STR, "--approve-for-me", "--model", "m",
         "--add-dir", "/x", "--add-dir", "/y",
     ]  # fmt: skip
     resume = agent.build_command(
-        "P", session_id="T", repo_root=Path("/r"), supported_flags=CODEX_RESUME_FLAGS
+        "P", session_id="T", repo_root=ROOT, supported_flags=CODEX_RESUME_FLAGS
     )
     assert resume == [
         "codex", "exec", "resume", "T", "P", "--json",
@@ -118,15 +120,15 @@ def test_codex_new_cli_uses_approve_for_me_and_config_on_resume() -> None:
 
 def test_codex_explicit_sandbox_mode_on_resume_becomes_config() -> None:
     agent = CodexAgent(codex_bin="codex", sandbox_mode="read-only", full_auto=False)
-    new = agent.build_command("P", repo_root=Path("/r"), supported_flags=CODEX_EXEC_FLAGS)
+    new = agent.build_command("P", repo_root=ROOT, supported_flags=CODEX_EXEC_FLAGS)
     assert new[-2:] == ["--sandbox", "read-only"]
     resume = agent.build_command(
-        "P", session_id="T", repo_root=Path("/r"), supported_flags=CODEX_RESUME_FLAGS
+        "P", session_id="T", repo_root=ROOT, supported_flags=CODEX_RESUME_FLAGS
     )
     assert resume[-2:] == ["-c", 'sandbox_mode="read-only"']
     # A CLI without --sandbox or --config gets no sandbox flag rather than a rejected one.
     bare = agent.build_command(
-        "P", session_id="T", repo_root=Path("/r"), supported_flags=frozenset({"--json"})
+        "P", session_id="T", repo_root=ROOT, supported_flags=frozenset({"--json"})
     )
     assert bare == ["codex", "exec", "resume", "T", "P", "--json"]
 
@@ -141,9 +143,7 @@ def test_codex_unsandboxed_bypasses_on_exec_and_resume(
     agent = CodexAgent(
         codex_bin="codex", unsandboxed=True, sandbox_mode="workspace-write", add_dirs=["/x"]
     )
-    cmd = agent.build_command(
-        "P", session_id=session_id, repo_root=Path("/r"), supported_flags=flags
-    )
+    cmd = agent.build_command("P", session_id=session_id, repo_root=ROOT, supported_flags=flags)
     assert cmd.count(CODEX_BYPASS_FLAG) == 1
     for dropped in ("--full-auto", "--approve-for-me", "--sandbox", "--add-dir", "-c"):
         assert dropped not in cmd
