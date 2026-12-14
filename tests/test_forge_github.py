@@ -615,3 +615,17 @@ def test_daemon_runner_fetch_unhandled_pr_feedback_delegates_to_github_forge(
         # Approved review ID was persisted as processed so it doesn't re-trigger
         processed = daemon_runner.load_processed_comment_ids(77)
         assert "PRR_200" in processed
+
+
+def test_comments_use_orchestack_tag_and_legacy_tag_stays_recognised(tmp_path: Path) -> None:
+    """New comments say "[Orchestack Daemon]"; comments posted under the old name stay ours."""
+    from orchestack.forge import GitLabForge
+    from orchestack.forge.github import DEFAULT_DAEMON_TAG, LEGACY_DAEMON_TAG
+
+    assert DEFAULT_DAEMON_TAG == "🤖 **[Orchestack Daemon]**"
+    assert daemon_runner.DAEMON_TAG == DEFAULT_DAEMON_TAG
+    for forge in (GitHubForge(repo_root=tmp_path), GitLabForge(repo_root=tmp_path)):
+        assert forge.daemon_tag == DEFAULT_DAEMON_TAG
+        assert forge._is_daemon_body(f"{DEFAULT_DAEMON_TAG} Addressed 1 review comment(s).")
+        assert forge._is_daemon_body(f"{LEGACY_DAEMON_TAG}\n\n### Phase 0000 Bootstrap")
+        assert not forge._is_daemon_body("1. Create main\n2. Keep it compatible with Chromium")

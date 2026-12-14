@@ -44,8 +44,11 @@ MAX_PR_COMMENT_LENGTH = 60000
 TRUNCATED_PR_COMMENT_PREFIX_LEN = 59900
 MAX_FAILED_LOG_CHARS = 12000
 
-DEFAULT_DAEMON_TAG = "🤖 **[BlueTeamHarness Daemon]**"
-ORCHESTACK_DAEMON_TAG = "🤖 **[Orchestack Daemon]**"
+# Prefix of every comment Orchestack posts. Comments with it are never treated as feedback (B4).
+DEFAULT_DAEMON_TAG = "🤖 **[Orchestack Daemon]**"
+ORCHESTACK_DAEMON_TAG = DEFAULT_DAEMON_TAG
+# Tag of comments posted before the rename; they are still recognised as Orchestack's own.
+LEGACY_DAEMON_TAG = "🤖 **[BlueTeamHarness Daemon]**"
 BOT_LOGINS: frozenset[str] = frozenset({"github-actions", "codecov"})
 
 CI_BILLING_OR_QUOTA_PATTERNS: tuple[str, ...] = (

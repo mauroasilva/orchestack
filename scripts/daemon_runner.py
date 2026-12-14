@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 The Blue Team Harness Authors
 
-"""Autonomous daemon runner for queued Blue Team Harness prompts.
+"""Autonomous daemon runner for queued Orchestack prompts.
 
 Monitors the repository for merged pull requests, pulls latest main,
 picks the lowest-numbered prompt in prompts/queued/, creates a fresh
@@ -158,6 +158,7 @@ from orchestack.forge.github import (  # noqa: E402
     CI_BILLING_OR_QUOTA_PATTERNS as _FORGE_CI_BILLING_OR_QUOTA_PATTERNS,
 )
 from orchestack.forge.github import (  # noqa: E402
+    DEFAULT_DAEMON_TAG,
     GitHubForge,
     gh_body_args,
     truncate_pr_comment,
@@ -242,7 +243,7 @@ REQUIRE_PR_DESCRIPTION = False
 ACTIVE_CONFIG: RepoConfig | None = None
 _LAST_BACKEND_RESPONSE: str | None = None
 _LAST_BACKEND_SESSION_ID: str | None = None
-DAEMON_TAG = "🤖 **[BlueTeamHarness Daemon]**"
+DAEMON_TAG = DEFAULT_DAEMON_TAG  # "🤖 **[Orchestack Daemon]**"
 DEFAULT_MAX_AUTO_HEAL_ATTEMPTS = 3
 # Kept as the documented Antigravity model slug; it is NOT applied as a default.
 # Without --model or [agent] model, each agent CLI uses its own default model.
@@ -5611,7 +5612,7 @@ def reconcile_startup_branch(
 
 def main() -> None:
     _ensure_open_file_limit()
-    parser = argparse.ArgumentParser(description="Blue Team Harness Prompt Daemon Runner")
+    parser = argparse.ArgumentParser(description="Orchestack Prompt Daemon Runner")
     parser.add_argument(
         "--repo",
         type=Path,
@@ -5841,7 +5842,7 @@ def main() -> None:
         initialize_baseline_permissions()
 
     logger.info(
-        "=== Blue Team Harness Daemon Started (%s) ===",
+        "=== Orchestack Daemon Started (%s) ===",
         "Unsandboxed" if is_unsandboxed() else "Sandboxed",
     )
     logger.info("Repository root   : %s", REPO_ROOT)
