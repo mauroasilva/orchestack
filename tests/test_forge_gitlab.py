@@ -361,7 +361,7 @@ def test_fetch_unprocessed_reviews_diff_notes_filtering_and_approvals(tmp_path: 
                     "id": 1004,
                     "system": False,
                     "author": {"username": "alice"},
-                    "body": "**[BlueTeamHarness Daemon]** Addressed 1 review comment(s).",
+                    "body": "🤖 **[Orchestack Daemon]** Addressed 1 review comment(s).",
                     "created_at": "2026-10-27T10:03:00Z",
                 },
                 {
@@ -659,7 +659,7 @@ def test_gitlab_forge_daemon_helpers_checks_failed_run_and_mark_green(tmp_path: 
             "state": "opened",
             "source_branch": "orchestack/0001-initial-api",
             "target_branch": "main",
-            "web_url": "https://gitlab.com/virginmediaO2/dept/blueteamharness/app/-/merge_requests/14",
+            "web_url": "https://gitlab.com/acme/dept/widgets/app/-/merge_requests/14",
         }
     ]
     recorded_cmds: list[list[str]] = []
@@ -728,7 +728,7 @@ def test_gitlab_forge_daemon_helpers_checks_failed_run_and_mark_green(tmp_path: 
             return _proc(0)
         return _proc(1)
 
-    project = "virginmediaO2/departments/dept-gcosec/dept-products/blueteamharness/app"
+    project = "acme/departments/dept-security/dept-products/widgets/app"
     forge = GitLabForge(repo_root=tmp_path, project_path=project, run_cmd_fn=mock_run)
 
     open_raw = forge.list_open_prs_raw(non_blocking=True)
@@ -766,9 +766,7 @@ def test_daemon_runner_gitlab_forge_routing_and_empty_remote_init(
         sys.path.insert(0, str(scripts_dir))
     daemon_mod: Any = importlib.import_module("daemon_runner")
 
-    remote = (
-        "git@gitlab.com:virginmediaO2/departments/dept-gcosec/dept-products/blueteamharness/app.git"
-    )
+    remote = "git@gitlab.com:acme/departments/dept-security/dept-products/widgets/app.git"
     subprocess.run(["git", "init", "-b", "main"], cwd=tmp_path, check=True, capture_output=True)
     subprocess.run(
         ["git", "remote", "add", "origin", remote],
@@ -785,8 +783,7 @@ def test_daemon_runner_gitlab_forge_routing_and_empty_remote_init(
     active_forge = daemon_mod._make_active_forge("glab")
     assert isinstance(active_forge, GitLabForge)
     assert (
-        active_forge.get_repo_slug()
-        == "virginmediaO2/departments/dept-gcosec/dept-products/blueteamharness/app"
+        active_forge.get_repo_slug() == "acme/departments/dept-security/dept-products/widgets/app"
     )
 
     dispatched: list[list[str]] = []

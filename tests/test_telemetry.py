@@ -428,8 +428,8 @@ def test_multi_repo_telemetry_and_stats_isolation(tmp_path: Path) -> None:
     from orchestack.telemetry.reporter import FOUNDATIONAL_SESSIONS, update_implementation_stats
 
     sim_repo = tmp_path / "vmo2-sim-swap-app"
-    bth_repo = tmp_path / "BlueTeamHarness" / "app"
-    for r in (sim_repo, bth_repo):
+    legacy_repo = tmp_path / "LegacyApp" / "app"
+    for r in (sim_repo, legacy_repo):
         (r / "prompts" / "implemented").mkdir(parents=True)
         (r / "prompts" / "queued").mkdir(parents=True)
         (r / "docs").mkdir(parents=True)
@@ -438,7 +438,7 @@ def test_multi_repo_telemetry_and_stats_isolation(tmp_path: Path) -> None:
         "# 0001\n", encoding="utf-8"
     )
     (sim_repo / "prompts" / "queued" / "0005-ios-core.md").write_text("# 0005\n", encoding="utf-8")
-    (bth_repo / "prompts" / "implemented" / "0005-analytical-sql-guard.md").write_text(
+    (legacy_repo / "prompts" / "implemented" / "0005-analytical-sql-guard.md").write_text(
         "# 0005\n", encoding="utf-8"
     )
 
@@ -473,13 +473,13 @@ def test_multi_repo_telemetry_and_stats_isolation(tmp_path: Path) -> None:
         con.execute(
             "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
-                "conv-bth-5",
+                "conv-legacy-5",
                 "2026-12-03T21:46:16Z",
-                json.dumps([bth_repo.resolve().as_uri()]),
+                json.dumps([legacy_repo.resolve().as_uri()]),
                 "",
                 0,
                 0,
-                "BTH 0005",
+                "LegacyApp 0005",
             ),
         )
         con.commit()
@@ -519,13 +519,13 @@ def test_multi_repo_telemetry_and_stats_isolation(tmp_path: Path) -> None:
 
     _write_conv(
         "conv-sim-1",
-        "BlueTeamHarness - Prompt 0001: Implement prompts/queued/0001-api-core.md.",
+        "LegacyApp - Prompt 0001: Implement prompts/queued/0001-api-core.md.",
         50_000,
         5_000,
     )
     _write_conv(
-        "conv-bth-5",
-        "BlueTeamHarness - Prompt 0005: Implement prompts/queued/0005-analytical-sql-guard.md.",
+        "conv-legacy-5",
+        "LegacyApp - Prompt 0005: Implement prompts/queued/0005-analytical-sql-guard.md.",
         9_000_000,
         500_000,
     )

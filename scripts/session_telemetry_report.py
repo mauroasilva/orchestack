@@ -263,7 +263,7 @@ def parse_session_transcript(
     # 2. Explicit daemon prompt kickoff in user messages
     if not prompt_num:
         m_p = re.search(
-            r"(?:BlueTeamHarness|Orchestack)\s*-\s*Prompt\s+(\d{4})",
+            r"Orchestack\s*-\s*Prompt\s+(\d{4})",
             combined_user,
             re.IGNORECASE,
         )

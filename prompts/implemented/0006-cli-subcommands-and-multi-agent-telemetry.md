@@ -3,7 +3,7 @@
 ## Read first
 - `docs/PROTOCOL.md` §1, §3, §3.1 (`B1`–`B8`), §4, §5
 - `docs/PLAN.md` §2 (`D11`, `D12`), §3, §9, §10, §12
-- `docs/learnings/0000-baseline-import-from-bth-learnings.md`
+- `docs/learnings/0000-baseline-import-learnings.md`
 - `src/orchestack/cli.py`
 - `scripts/session_telemetry_report.py`
 - `scripts/run_daemon.sh`

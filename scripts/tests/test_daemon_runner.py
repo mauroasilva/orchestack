@@ -1,4 +1,4 @@
-"""Standalone regression unit test suite for BlueTeamHarness autonomous daemon runner.
+"""Standalone regression unit test suite for the Orchestack autonomous daemon runner.
 
 Tests cover:
 - macOS desktop notifications and sounds
@@ -1578,7 +1578,7 @@ def test_reconcile_startup_branch_not_merged_commits_and_opens_pr(tmp_path: Path
         res = MagicMock()
         res.returncode = 0
         if cmd == ["git", "status", "--porcelain"]:
-            res.stdout = " M src/bth/test.py\n"
+            res.stdout = " M src/app/test.py\n"
         elif cmd[:3] == ["git", "cat-file", "-e"]:
             res.returncode = 1  # Not merged in origin/main
         else:

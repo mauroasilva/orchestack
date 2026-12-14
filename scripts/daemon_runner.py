@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 The Blue Team Harness Authors
+# Copyright 2026 The Orchestack Authors
 
 """Autonomous daemon runner for queued Orchestack prompts.
 
@@ -283,7 +283,6 @@ CLI_SUMMARIES_DB = CLI_DIR / "conversation_summaries.db"
 CLI_LOG_FILE = CLI_DIR / "cli.log"
 _DEFAULT_CLI_LOG_FILE = CLI_LOG_FILE
 
-ALT_REPO_ROOT = Path.home() / "OneDrive - Virgin Media O2" / "Code" / "BlueTeamHarness"
 
 # Granular, least-privilege baseline allowlist
 # In Antigravity CLI, command(target) matches exact command, while
@@ -295,15 +294,11 @@ SAFE_BASELINE_ALLOW = [
     f"write_file({REPO_ROOT}/)",
     f"write_file({REPO_ROOT.resolve()})",
     f"write_file({REPO_ROOT.resolve()}/)",
-    f"write_file({ALT_REPO_ROOT})",
-    f"write_file({ALT_REPO_ROOT}/)",
     # Git directory permissions for internal repository operations (staging, committing, locking)
     f"write_file({REPO_ROOT}/.git)",
     f"write_file({REPO_ROOT}/.git/)",
     f"write_file({REPO_ROOT.resolve()}/.git)",
     f"write_file({REPO_ROOT.resolve()}/.git/)",
-    f"write_file({ALT_REPO_ROOT}/.git)",
-    f"write_file({ALT_REPO_ROOT}/.git/)",
     # Development commands in sandbox
     "command(git)",
     "command(git *)",
@@ -311,8 +306,6 @@ SAFE_BASELINE_ALLOW = [
     "command(uv *)",
     "command(make)",
     "command(make *)",
-    "command(bth)",
-    "command(bth *)",
     "command(grep)",
     "command(grep *)",
     # Network access for python package resolution (e.g. uv add duckdb)
@@ -342,7 +335,7 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
-logger = logging.getLogger("bth-daemon")
+logger = logging.getLogger("orchestack-daemon")
 
 
 def configure_runtime(config: RepoConfig) -> RepoConfig:
@@ -1366,8 +1359,6 @@ def prompt_user_permission_action(
             f"write_file({REPO_ROOT}/)",
             f"write_file({REPO_ROOT.resolve()})",
             f"write_file({REPO_ROOT.resolve()}/)",
-            f"write_file({ALT_REPO_ROOT})",
-            f"write_file({ALT_REPO_ROOT}/)",
         ]
         rule_specific = [f"write_file({target})"] if target else rules_project
 
@@ -1543,7 +1534,7 @@ def prompt_user_permission_action(
             print("  [1] Enter directory path to allow reading")
         if rules_file:
             print(f"  [2] Allow reading this specific file only:\n      {rules_file[0]}")
-        print("  [3] Enter custom pattern (e.g. read_file(/private/tmp/bth-oldcode/))")
+        print("  [3] Enter custom pattern (e.g. read_file(/private/tmp/old-checkout/))")
         print("  [4] Send redirect message to session (Deny read and instruct agent to pivot)")
         print("  [5] Deny and abort (keep branch for inspection)")
 

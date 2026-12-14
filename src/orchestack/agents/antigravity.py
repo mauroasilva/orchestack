@@ -28,7 +28,7 @@ from orchestack.agents.base import (
     PermissionDenial,
 )
 
-logger = logging.getLogger("bth-daemon")
+logger = logging.getLogger("orchestack-daemon")
 
 # Kept as the documented Antigravity model slug; it is NOT applied as a default.
 # Without --model or [agent] model, each agent CLI uses its own default model.
@@ -42,7 +42,6 @@ CLI_CONV_DIR = CLI_DIR / "conversations"
 CLI_SUMMARIES_DB = CLI_DIR / "conversation_summaries.db"
 CLI_LOG_FILE = CLI_DIR / "cli.log"
 
-ALT_REPO_ROOT = Path.home() / "OneDrive - Virgin Media O2" / "Code" / "BlueTeamHarness"
 
 NETWORK_AND_TRANSIENT_PATTERNS: list[tuple[str, str]] = [
     ("can't assign requested address", "Network interface down / unassigned address"),
@@ -234,7 +233,7 @@ def resolve_companion_or_git_repo_root(
 
 def build_safe_baseline_allow(
     repo_root: Path,
-    alt_repo_root: Path | None = ALT_REPO_ROOT,
+    alt_repo_root: Path | None = None,
     *,
     companion_repos: Sequence[Path] = (),
     check_cmd: str = "make check",
@@ -295,8 +294,6 @@ def build_safe_baseline_allow(
             "command(./.terraform.bin/terraform *)",
             f"command({resolved_root}/.terraform.bin/terraform)",
             f"command({resolved_root}/.terraform.bin/terraform *)",
-            "command(bth)",
-            "command(bth *)",
             "command(grep)",
             "command(grep *)",
             "unsandboxed(uv)",
@@ -2797,7 +2794,6 @@ def initialize_baseline_permissions(
     resolved_allow = (
         build_safe_baseline_allow(
             resolved_repo_root,
-            alt_repo_root=None if isolate_repo else ALT_REPO_ROOT,
             companion_repos=all_companions,
             check_cmd=check_cmd,
         )

@@ -15,7 +15,7 @@ To start a session, see `docs/KICKOFF.md` for the exact kickoff prompt to paste.
 2. Navigate `docs/PLAN.md`, the architecture source of truth. Start at its
    section index, then read the sections and decisions your prompt names (§1).
 3. Read the **Summary block** of each file in `docs/learnings/` (especially
-   `0000-baseline-import-from-bth-learnings.md`). Open a full learnings file
+   `0000-baseline-import-learnings.md`). Open a full learnings file
    only when it is relevant to your prompt.
 4. Take the **lowest-numbered** prompt in `prompts/queued/`, unless the user
    names a specific one. That prompt is your entire task.

@@ -636,20 +636,20 @@ def test_read_file_denial_extraction_and_security_gate_whitelisting(
     from orchestack.agents.antigravity import build_read_file_allow_rules
 
     dir_rules = build_read_file_allow_rules(
-        "/private/tmp/bth-oldcode/pyproject.toml",
+        "/private/tmp/old-checkout/pyproject.toml",
         directory_scope=True,
     )
-    assert "read_file(/private/tmp/bth-oldcode)" in dir_rules
-    assert "read_file(/private/tmp/bth-oldcode/)" in dir_rules
-    assert "read_file(/tmp/bth-oldcode)" in dir_rules
-    assert "read_file(/tmp/bth-oldcode/)" in dir_rules
+    assert "read_file(/private/tmp/old-checkout)" in dir_rules
+    assert "read_file(/private/tmp/old-checkout/)" in dir_rules
+    assert "read_file(/tmp/old-checkout)" in dir_rules
+    assert "read_file(/tmp/old-checkout/)" in dir_rules
 
     file_rules = build_read_file_allow_rules(
-        "/private/tmp/bth-oldcode/pyproject.toml",
+        "/private/tmp/old-checkout/pyproject.toml",
         directory_scope=False,
     )
-    assert "read_file(/private/tmp/bth-oldcode/pyproject.toml)" in file_rules
-    assert "read_file(/tmp/bth-oldcode/pyproject.toml)" in file_rules
+    assert "read_file(/private/tmp/old-checkout/pyproject.toml)" in file_rules
+    assert "read_file(/tmp/old-checkout/pyproject.toml)" in file_rules
 
     brain_dir = tmp_path / "brain"
     conv_logs = brain_dir / "conv-read-1" / ".system_generated" / "logs"
@@ -661,7 +661,7 @@ def test_read_file_denial_extraction_and_security_gate_whitelisting(
                 "tool_calls": [
                     {
                         "name": "read_file",
-                        "args": {"Path": "/private/tmp/bth-oldcode/pyproject.toml"},
+                        "args": {"Path": "/private/tmp/old-checkout/pyproject.toml"},
                     }
                 ],
             }
@@ -681,7 +681,7 @@ def test_read_file_denial_extraction_and_security_gate_whitelisting(
         cli_log_file=tmp_path / "cli.log",
     )
     assert perm_kind == "read_file"
-    assert target == "/private/tmp/bth-oldcode/pyproject.toml"
+    assert target == "/private/tmp/old-checkout/pyproject.toml"
 
     scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
     if str(scripts_dir) not in sys.path:
@@ -693,15 +693,15 @@ def test_read_file_denial_extraction_and_security_gate_whitelisting(
     monkeypatch.setattr("builtins.input", lambda _prompt="": "1")
 
     action, detail = daemon_mod.prompt_user_permission_action(
-        ("read_file", "/private/tmp/bth-oldcode/pyproject.toml")
+        ("read_file", "/private/tmp/old-checkout/pyproject.toml")
     )
     assert action == "allow"
-    assert detail == "read_file(/private/tmp/bth-oldcode)"
+    assert detail == "read_file(/private/tmp/old-checkout)"
 
     saved = json.loads(settings_file.read_text(encoding="utf-8"))
     allow_list = saved["permissions"]["allow"]
-    assert "read_file(/private/tmp/bth-oldcode)" in allow_list
-    assert "read_file(/tmp/bth-oldcode)" in allow_list
+    assert "read_file(/private/tmp/old-checkout)" in allow_list
+    assert "read_file(/tmp/old-checkout)" in allow_list
     assert not any(r.startswith("command(") for r in allow_list)
 
 
@@ -768,14 +768,14 @@ def test_multi_repo_conversation_isolation_and_recovery(tmp_path: Path) -> None:
     import contextlib
 
     code_dir = tmp_path / "Code"
-    bth_repo = code_dir / "BlueTeamHarness" / "app"
+    legacy_repo = code_dir / "LegacyApp" / "app"
     sim_repo = code_dir / "vmo2-sim-swap-app"
     verify_repo = code_dir / "vmo2-verify-app"
-    for r in (bth_repo, sim_repo, verify_repo):
+    for r in (legacy_repo, sim_repo, verify_repo):
         (r / "prompts" / "queued").mkdir(parents=True)
         (r / "prompts" / "implemented").mkdir(parents=True)
 
-    (bth_repo / "prompts" / "implemented" / "0015-canonical-rest-api-auth.md").write_text(
+    (legacy_repo / "prompts" / "implemented" / "0015-canonical-rest-api-auth.md").write_text(
         "# 0015\n", encoding="utf-8"
     )
     (sim_repo / "prompts" / "implemented" / "0003-android-core.md").write_text(
@@ -858,13 +858,13 @@ def test_multi_repo_conversation_isolation_and_recovery(tmp_path: Path) -> None:
                 "",
             ),
         )
-        # BlueTeamHarness 0015 (NEWEST globally at 00:43:02Z - the exact leak scenario!)
+        # LegacyApp 0015 (NEWEST globally at 00:43:02Z - the exact leak scenario!)
         con.execute(
             "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
-                "conv-bth-0015",
+                "conv-legacy-0015",
                 "2026-12-04T00:43:02Z",
-                json.dumps([bth_repo.resolve().as_uri()]),
+                json.dumps([legacy_repo.resolve().as_uri()]),
                 "",
                 0,
                 0,
@@ -919,7 +919,7 @@ def test_multi_repo_conversation_isolation_and_recovery(tmp_path: Path) -> None:
     )
     _write_transcript(
         brain_dir,
-        "conv-bth-0015",
+        "conv-legacy-0015",
         [
             {
                 "step_index": 479,
@@ -932,7 +932,7 @@ def test_multi_repo_conversation_isolation_and_recovery(tmp_path: Path) -> None:
         mtime=t_start + 182.0,
     )
 
-    # 1. Repo-scoped lookup for vmo2-sim-swap-app ignores newer conv-bth-0015 AND subagent
+    # 1. Repo-scoped lookup for vmo2-sim-swap-app ignores newer conv-legacy-0015 AND subagent
     assert (
         get_latest_conversation_id(
             since_timestamp=t_start,
@@ -943,7 +943,7 @@ def test_multi_repo_conversation_isolation_and_recovery(tmp_path: Path) -> None:
         == "conv-sim-0004"
     )
 
-    # 2. Transcript status and summary for vmo2-sim-swap-app never leak Step 479 from BTH
+    # 2. Transcript status and summary for vmo2-sim-swap-app never leak Step 479 from LegacyApp
     status = get_session_transcript_status(
         None,
         since_timestamp=t_start,
@@ -996,13 +996,13 @@ def test_multi_repo_conversation_isolation_and_recovery(tmp_path: Path) -> None:
     )
     assert (
         recover_repo_conversation_id(
-            bth_repo,
+            legacy_repo,
             prompt_name="0015-canonical-rest-api-auth.md",
-            session_state_file=bth_repo / ".daemon" / "session_state.json",
+            session_state_file=legacy_repo / ".daemon" / "session_state.json",
             brain_dir=brain_dir,
             summaries_db=db_file,
         )
-        == "conv-bth-0015"
+        == "conv-legacy-0015"
     )
 
 
@@ -1026,7 +1026,7 @@ def test_daemon_runner_pins_conv_id_settings_and_log_per_repo(
 
     code_dir = tmp_path / "Code"
     sim_repo = code_dir / "vmo2-sim-swap-app"
-    other_repo = code_dir / "BlueTeamHarness"
+    other_repo = code_dir / "LegacyApp"
     (sim_repo / "prompts" / "queued").mkdir(parents=True)
     (sim_repo / "prompts" / "implemented").mkdir(parents=True)
     (sim_repo / "docs" / "learnings").mkdir(parents=True)
@@ -1192,3 +1192,21 @@ def test_daemon_runner_pins_conv_id_settings_and_log_per_repo(
     finally:
         for key, val in saved_globals.items():
             setattr(daemon_mod, key, val)
+
+
+def test_baseline_allow_grants_file_access_only_inside_the_repo(tmp_path: Path) -> None:
+    """The agy baseline allowlist names no folder outside the target repo, and no `bth` command."""
+    import re
+
+    from orchestack.agents.antigravity import build_safe_baseline_allow
+
+    repo = tmp_path / "target"
+    repo.mkdir()
+    roots = (str(repo), str(repo.resolve()))
+    rules = build_safe_baseline_allow(repo)
+    file_rules = [r for r in rules if re.match(r"(read|write|edit)_file\(", r)]
+    assert file_rules
+    for rule in file_rules:
+        path = rule[rule.index("(") + 1 : -1]
+        assert path.startswith(roots), rule
+    assert not [r for r in rules if r.startswith("command(bth")]
