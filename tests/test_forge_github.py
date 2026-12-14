@@ -396,9 +396,9 @@ def test_fetch_unprocessed_reviews_filters_bots_and_daemon_tag_and_tracks_approv
                 "createdAt": "2026-10-27T09:02:00Z",
             },
             {
-                "id": "IC_legacy_daemon",
+                "id": "IC_daemon_emoji",
                 "author": {"login": "alice"},
-                "body": "**[BlueTeamHarness Daemon]** Addressed 1 review comment(s).",
+                "body": "🤖 **[Orchestack Daemon]** Addressed 1 review comment(s).",
                 "createdAt": "2026-10-27T09:03:00Z",
             },
             {
@@ -615,3 +615,16 @@ def test_daemon_runner_fetch_unhandled_pr_feedback_delegates_to_github_forge(
         # Approved review ID was persisted as processed so it doesn't re-trigger
         processed = daemon_runner.load_processed_comment_ids(77)
         assert "PRR_200" in processed
+
+
+def test_comments_are_tagged_orchestack_daemon(tmp_path: Path) -> None:
+    """Orchestack signs its comments "[Orchestack Daemon]" and skips them as feedback (B4)."""
+    from orchestack.forge import GitLabForge
+    from orchestack.forge.github import DEFAULT_DAEMON_TAG
+
+    assert DEFAULT_DAEMON_TAG == "🤖 **[Orchestack Daemon]**"
+    assert daemon_runner.DAEMON_TAG == DEFAULT_DAEMON_TAG
+    for forge in (GitHubForge(repo_root=tmp_path), GitLabForge(repo_root=tmp_path)):
+        assert forge.daemon_tag == DEFAULT_DAEMON_TAG
+        assert forge._is_daemon_body(f"{DEFAULT_DAEMON_TAG} Addressed 1 review comment(s).")
+        assert not forge._is_daemon_body("1. Create main\n2. Keep it compatible with Chromium")

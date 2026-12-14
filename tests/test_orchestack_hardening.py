@@ -595,7 +595,7 @@ def test_jetski_permission_synthesis_companion_repo_preseeding_and_duplicate_hal
     tf_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     tf_bin.chmod(0o755)
 
-    nested_companion_file = companion_app / "src" / "bth" / "cloud" / "gcp.py"
+    nested_companion_file = companion_app / "src" / "app" / "cloud" / "gcp.py"
     nested_companion_file.parent.mkdir(parents=True)
     nested_companion_file.write_text("PROJECT = 'demo'\n", encoding="utf-8")
 
@@ -632,7 +632,7 @@ def test_jetski_permission_synthesis_companion_repo_preseeding_and_duplicate_hal
         repo_root=infra_repo,
     )
     assert comp_rules[0] == f"read_file({companion_app.resolve()})"
-    assert not any("src/bth/cloud" in r for r in comp_rules)
+    assert not any("src/app/cloud" in r for r in comp_rules)
 
     # 3c. jetski stderr fixtures across mcp, unsandboxed, command, edit_file, read_file
     brain_dir = tmp_path / "brain"

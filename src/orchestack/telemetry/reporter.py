@@ -352,13 +352,6 @@ def infer_prompt_num(
             return m_src.group(1)
 
     combined_all = f"{combined_user} {combined_sample}"
-    if (
-        is_orchestack
-        and "blueteamharness" in combined_all.lower()
-        and "orchestack" not in combined_all.lower()
-        and conv_id not in FOUNDATIONAL_SESSIONS
-    ):
-        return None
 
     # 3. Explicit daemon prompt kickoff in user messages
     m_p = re.search(

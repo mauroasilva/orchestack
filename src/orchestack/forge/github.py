@@ -44,8 +44,9 @@ MAX_PR_COMMENT_LENGTH = 60000
 TRUNCATED_PR_COMMENT_PREFIX_LEN = 59900
 MAX_FAILED_LOG_CHARS = 12000
 
-DEFAULT_DAEMON_TAG = "🤖 **[BlueTeamHarness Daemon]**"
-ORCHESTACK_DAEMON_TAG = "🤖 **[Orchestack Daemon]**"
+# Prefix of every comment Orchestack posts. Comments with it are never treated as feedback (B4).
+DEFAULT_DAEMON_TAG = "🤖 **[Orchestack Daemon]**"
+ORCHESTACK_DAEMON_TAG = DEFAULT_DAEMON_TAG
 BOT_LOGINS: frozenset[str] = frozenset({"github-actions", "codecov"})
 
 CI_BILLING_OR_QUOTA_PATTERNS: tuple[str, ...] = (
@@ -179,7 +180,6 @@ class GitHubForge:
             self.daemon_tag in body
             or DEFAULT_DAEMON_TAG in body
             or ORCHESTACK_DAEMON_TAG in body
-            or "[BlueTeamHarness Daemon]" in body
             or "[Orchestack Daemon]" in body
         )
 

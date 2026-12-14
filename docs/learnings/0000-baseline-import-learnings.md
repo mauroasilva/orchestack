@@ -1,4 +1,4 @@
-# 0000 — Baseline import from BlueTeamHarness — Learnings
+# 0000 — Baseline import — Learnings
 
 ## Summary
 - **What shipped**: Imported the production-hardened `scripts/daemon_runner.py` (4,290 lines), `scripts/tests/test_daemon_runner.py` (2,553 lines, 82 unit tests), `scripts/session_telemetry_report.py` (596 lines), and `scripts/run_daemon.sh` as the Day-0 baseline of Orchestack.

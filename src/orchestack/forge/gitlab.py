@@ -218,7 +218,6 @@ class GitLabForge:
             self.daemon_tag in body
             or DEFAULT_DAEMON_TAG in body
             or ORCHESTACK_DAEMON_TAG in body
-            or "[BlueTeamHarness Daemon]" in body
             or "[Orchestack Daemon]" in body
         )
 

@@ -18,7 +18,7 @@
    - `@runtime_checkable class ForgeProvider(Protocol)` defines the 10 forge methods (`get_repo_slug`, `list_open_prs`, `get_pr_for_branch`, `get_pr_state`, `create_pr`, `get_ci_status`, `is_ci_quota_failure`, `fetch_unprocessed_reviews`, `post_pr_comment`, `merge_pr`).
 
 2. **`GitHubForge` Implementation (`src/orchestack/forge/github.py`)**:
-   - Preserves `B4` (Review & Inline Comment Deduplication): filters out `*[bot]`, `github-actions`, `codecov`, `DAEMON_TAG`, `[BlueTeamHarness Daemon]`, and `[Orchestack Daemon]`; returns newly seen `APPROVED` review IDs in the second element of `fetch_unprocessed_reviews(pr_number, processed_ids)` so callers can mark them processed without triggering a feedback loop; truncates PR reply comments >60,000 characters to `59,900` chars + `"\n\n... (truncated)"`.
+   - Preserves `B4` (Review & Inline Comment Deduplication): filters out `*[bot]`, `github-actions`, `codecov`, `DAEMON_TAG` and `[Orchestack Daemon]`; returns newly seen `APPROVED` review IDs in the second element of `fetch_unprocessed_reviews(pr_number, processed_ids)` so callers can mark them processed without triggering a feedback loop; truncates PR reply comments >60,000 characters to `59,900` chars + `"\n\n... (truncated)"`.
    - Preserves `B5` (CI Billing/Quota Fallback): falls back to `gh run view <run_id>` (without `--log-failed`) whenever `gh run view <run_id> --log-failed` fails, returns empty output, or reports `"log not found"` so workflow-level billing/spending-limit annotations are always inspected.
 
 3. **`daemon_runner.py` Delegation**:

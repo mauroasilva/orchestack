@@ -3,7 +3,7 @@
 ## Read first
 - `docs/PROTOCOL.md` §1, §3, §3.1 (`B3`, `B4`, `B5`), §4, §5
 - `docs/PLAN.md` §2 (`D1`, `D4`, `D9`, `D11`), §3, §5, §8
-- `docs/learnings/0000-baseline-import-from-bth-learnings.md`
+- `docs/learnings/0000-baseline-import-learnings.md`
 - `scripts/daemon_runner.py`
 - `scripts/tests/test_daemon_runner.py`
 
