@@ -12,7 +12,7 @@
 ### 1. `ClaudeCodeAgent` (`src/orchestack/agents/claude_code.py`)
 - **Kickoff & Resume**:
   - Kickoff: `claude -p <prompt> --output-format stream-json --verbose [--model <model>] [--allowedTools ...]`.
-  - Resume: `claude -p <prompt> --resume <session_id> --output-format stream-json --verbose` (falls back to `--continue` if `session_id` is not yet known). Never passes `--dangerously-skip-permissions` (`B6`).
+  - Resume: `claude -p <prompt> --resume <session_id> --output-format stream-json --verbose` (falls back to `--continue` if `session_id` is not yet known). Passes `--dangerously-skip-permissions` only with the opt-in `--unsandboxed` (`D18`).
 - **Stream & Session Parsing (`B1`, `B2`)**:
   - Parses JSONL events from stdout or `cli_log_path` starting at `cli_log_offset`.
   - Extracts `session_id` from `{"type": "system", "subtype": "init"}` or `{"type": "result"}` events, falling back to `~/.claude/projects/<project-slug>/<session_id>.jsonl` filtered by `since_timestamp` (`B1`).
@@ -25,7 +25,8 @@
 ### 2. `CodexAgent` (`src/orchestack/agents/codex.py`)
 - **Kickoff & Resume**:
   - Kickoff: `codex exec <prompt> --json -C <repo_root> --full-auto` (or `--sandbox <mode>` and `--add-dir <dir>`).
-  - Resume: `codex exec resume <session_id> <prompt> --json`. Never passes `--dangerously-bypass-approvals-and-sandbox` (`B6`).
+  - Resume: `codex exec resume <session_id> <prompt> --json`. Passes `--dangerously-bypass-approvals-and-sandbox` only with the opt-in `--unsandboxed` (`D18`).
+  - Flags follow the installed CLI (`D18`): `codex exec [resume] --help` is read once per run. Codex CLIs without `--full-auto` get `--approve-for-me`; `exec resume`, which accepts neither `--sandbox` nor `--add-dir`, gets `-c sandbox_mode=...` and `-c sandbox_workspace_write.writable_roots=[...]`. If the help cannot be read, the flags above are used unchanged.
 - **Stream & Session Parsing (`B1`, `B2`)**:
   - Parses JSONL events from stdout or `cli_log_path` starting at `cli_log_offset`.
   - Extracts `thread_id` (`session_id`) from `{"type": "thread.started"}` or `~/.codex/sessions/**/rollout-*.jsonl` filtered by `since_timestamp` (`B1`).

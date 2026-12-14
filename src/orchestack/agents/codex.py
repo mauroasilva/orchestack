@@ -26,9 +26,11 @@ from orchestack.agents.base import (
     HeartbeatInfo,
     PermissionDenial,
 )
+from orchestack.agents.cli_flags import probe_long_flags
 from orchestack.platform_compat import prompt_via_stdin, spawn_argv
 
 DEFAULT_CODEX_SESSIONS_DIR = Path.home() / ".codex" / "sessions"
+CODEX_BYPASS_FLAG = "--dangerously-bypass-approvals-and-sandbox"
 
 _CODEX_DENIAL_PHRASES: tuple[str, ...] = (
     "sandbox_error",
@@ -491,9 +493,12 @@ class CodexAgent:
         repo_root: Path | None = None,
         sessions_dir: Path | None = None,
         cli_log_path: Path | None = None,
+        unsandboxed: bool = False,
     ) -> None:
         self.codex_bin = codex_bin
         self.model = model
+        # D18: opt-in `--dangerously-bypass-approvals-and-sandbox`; off by default.
+        self.unsandboxed = unsandboxed
         self.sandbox_mode = sandbox_mode
         self.full_auto = full_auto
         self._add_dirs: list[str] = list(add_dirs) if add_dirs else []
@@ -533,6 +538,11 @@ class CodexAgent:
             pass
         return True, resolved
 
+    def supported_flags(self, *, resume: bool) -> frozenset[str] | None:
+        """Long flags of the installed `codex exec` (or `exec resume`), or `None` if unknown."""
+        sub = ["exec", "resume"] if resume else ["exec"]
+        return probe_long_flags([self.codex_bin, *sub, "--help"])
+
     def build_command(
         self,
         prompt: str,
@@ -540,11 +550,19 @@ class CodexAgent:
         repo_root: Path | None = None,
         *,
         stdin_prompt: bool = False,
+        supported_flags: frozenset[str] | None = None,
     ) -> list[str]:
         """Construct `codex exec` or `codex exec resume` CLI arguments.
 
         With `stdin_prompt`, the prompt argument is `-` and codex reads the prompt from stdin
         (used on Windows, see `platform_compat.prompt_via_stdin()`).
+
+        `supported_flags` is the set of long flags the installed `codex exec` (or `codex exec
+        resume`) lists in its help (see `supported_flags()`). With `None` (unknown) the
+        historical flags are used unchanged. Otherwise flags the CLI dropped are replaced:
+        `--full-auto` by `--approve-for-me`, and on `exec resume`, which takes neither
+        `--sandbox` nor `--add-dir`, by `-c sandbox_mode=...` and
+        `-c sandbox_workspace_write.writable_roots=[...]`.
         """
         target_root = repo_root or self.repo_root or Path.cwd()
         prompt_arg = "-" if stdin_prompt else prompt
@@ -553,16 +571,40 @@ class CodexAgent:
         else:
             cmd = [self.codex_bin, "exec", prompt_arg, "--json", "-C", str(target_root)]
 
-        if self.sandbox_mode:
-            cmd.extend(["--sandbox", self.sandbox_mode])
+        def accepts(flag: str) -> bool:
+            return supported_flags is None or flag in supported_flags
+
+        def config_args(key: str, value: object) -> list[str]:
+            # `-c` values are parsed as TOML; JSON strings and arrays are valid TOML.
+            return ["-c", f"{key}={json.dumps(value)}"] if accepts("--config") else []
+
+        if self.unsandboxed:
+            # D18: no sandbox, no approvals; writable roots and sandbox modes do not apply.
+            cmd.append(CODEX_BYPASS_FLAG)
+        elif self.sandbox_mode:
+            if accepts("--sandbox"):
+                cmd.extend(["--sandbox", self.sandbox_mode])
+            else:
+                cmd.extend(config_args("sandbox_mode", self.sandbox_mode))
         elif self.full_auto:
-            cmd.append("--full-auto")
+            if accepts("--full-auto"):
+                cmd.append("--full-auto")
+            elif accepts("--approve-for-me"):
+                cmd.append("--approve-for-me")
+            elif accepts("--sandbox"):
+                cmd.extend(["--sandbox", "workspace-write"])
+            else:
+                cmd.extend(config_args("sandbox_mode", "workspace-write"))
 
         if self.model:
             cmd.extend(["--model", self.model])
 
-        for directory in self._add_dirs:
-            cmd.extend(["--add-dir", directory])
+        if self._add_dirs and not self.unsandboxed:
+            if accepts("--add-dir"):
+                for directory in self._add_dirs:
+                    cmd.extend(["--add-dir", directory])
+            else:
+                cmd.extend(config_args("sandbox_workspace_write.writable_roots", self._add_dirs))
 
         if self.extra_args:
             cmd.extend(self.extra_args)
@@ -585,7 +627,11 @@ class CodexAgent:
         via_stdin = prompt_via_stdin()
         cmd = spawn_argv(
             self.build_command(
-                prompt, session_id=session_id, repo_root=repo_root, stdin_prompt=via_stdin
+                prompt,
+                session_id=session_id,
+                repo_root=repo_root,
+                stdin_prompt=via_stdin,
+                supported_flags=self.supported_flags(resume=bool(session_id)),
             )
         )
         run_kwargs: dict[str, Any] = {"input": prompt} if via_stdin else {}

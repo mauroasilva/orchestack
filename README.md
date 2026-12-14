@@ -41,6 +41,41 @@ Windows notes:
 - A Makefile `check` target is only auto-detected as the Definition of Done when `make` is installed. Without `make`, Orchestack falls back to `pytest`, `npm test`, `cargo test`, or `go test ./...`; set `check_cmd` in `.orchestack.toml` to choose explicitly.
 - Known Windows gaps (tracked as expected failures in CI): code that matches file paths as POSIX strings does not yet handle `C:\...` paths. On Windows this affects Antigravity's automatic permission whitelisting and repo-scoped `agy` session lookup, Codex auto-whitelisting of directories outside the repository, and per-repository telemetry attribution. Approve such permissions manually if a session stops on a denial.
 
+### Cloud-Container Mode (`--cloud-container`)
+
+Use `--cloud-container` (or `ORCHESTACK_CLOUD_CONTAINER=1`, or `cloud_container = true` in `.orchestack.toml`) when Orchestack runs inside a short-lived cloud container, such as a Claude Code cloud session. Without the flag, Orchestack runs in normal (local) mode and behaves as before.
+
+| | Local mode (default) | Cloud-container mode |
+| :--- | :--- | :--- |
+| GitHub access | `gh pr ...`, `gh repo view` | `gh api` REST only (`gh pr`/`gh repo view` need GraphQL, which such containers can block); `gh run` and `gh api` work in both |
+| Per-PR state (handled comments, CI-heal and review circuit-breaker counters) | `logs/pr_reviews.json` | One collapsed "Orchestack state" comment on each PR, so it survives container restarts. GitLab repositories keep the local file |
+| `orchestack run --once` | Runs one prompt cycle; waits while a PR is open | Makes one non-blocking pass: handles new review comments and CI failures on the open PR, then exits. Run it again on each PR event or on a schedule |
+| Network check | Direct connections to public hosts | Reaches the configured `HTTPS_PROXY` |
+| `orchestack doctor` auth check | `gh auth status` | `gh api user` |
+| Agent session resume | Latest session in the agent CLI's history | Only sessions started by this Orchestack run (the container may hold the hosting agent's own sessions) |
+
+In both modes, every reply Orchestack posts after handling review comments or a CI failure carries a hidden `<!-- orchestack:handled ... -->` marker listing what it handled, so a fresh checkout or container never answers the same comment twice.
+
+```bash
+uv run orchestack run --repo /path/to/target-repo --agent claude --cloud-container --once
+```
+
+### Unsandboxed Agents (`--unsandboxed`)
+
+By default, agent sessions run sandboxed: when the agent CLI denies a tool, Orchestack adds an allow rule and resumes the session, which costs a turn per denied tool. On a host that is already isolated, such as a throwaway cloud container or VM, `--unsandboxed` (or `ORCHESTACK_UNSANDBOXED=1`, or `unsandboxed = true` in `.orchestack.toml`) skips that step:
+
+| Agent | Sandboxed (default) | `--unsandboxed` |
+| :--- | :--- | :--- |
+| `claude` | Allow rules via `--allowedTools` and `.claude/settings.local.json` | `--dangerously-skip-permissions` |
+| `codex` | `--full-auto`, or `--approve-for-me` on Codex CLIs without it | `--dangerously-bypass-approvals-and-sandbox` |
+| `agy` | `--sandbox` | No `--sandbox`; adds `--dangerously-skip-permissions` or `--yolo` if `agy --help` lists one |
+
+The agent can then run any command and change any file the Orchestack user can, so use it only where that is acceptable. Claude Code refuses `--dangerously-skip-permissions` for root unless the environment identifies itself as a sandbox; Orchestack warns at startup if every session would be refused.
+
+```bash
+uv run orchestack run --repo /path/to/target-repo --agent claude --cloud-container --unsandboxed --once
+```
+
 ---
 
 ## Installation
@@ -213,6 +248,8 @@ backend = "agy"
 - `--dry-run` — Simulate the daemon loop without invoking the coding agent.
 - `--resume` / `--fresh` — Resume an existing session on the active branch or force a clean start.
 - `--auto-whitelist` / `--no-auto-whitelist` — Enable or disable automatic collaborator whitelisting for PR/MR review feedback.
+- `--cloud-container` / `--no-cloud-container` — Cloud-container mode (`ORCHESTACK_CLOUD_CONTAINER`); see [Cloud-Container Mode](#cloud-container-mode---cloud-container). Also accepted by `status` and `doctor`.
+- `--unsandboxed` / `--no-unsandboxed` — Run the agent CLI without its sandbox and approval prompts (`ORCHESTACK_UNSANDBOXED`); see [Unsandboxed Agents](#unsandboxed-agents---unsandboxed). `status` shows the configured setting.
 
 ---
 

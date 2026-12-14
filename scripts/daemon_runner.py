@@ -113,6 +113,7 @@ from orchestack.agents.antigravity import (  # noqa: E402
 )
 from orchestack.agents.base import AgentBackend  # noqa: E402
 from orchestack.agents.claude_code import ClaudeCodeAgent  # noqa: E402
+from orchestack.agents.cli_flags import probe_long_flags  # noqa: E402
 from orchestack.agents.codex import CodexAgent  # noqa: E402
 from orchestack.agents.factory import (  # noqa: E402
     create_agent_backend,
@@ -168,6 +169,7 @@ from orchestack.forge.gitlab import (  # noqa: E402
     GitLabForge,
     is_gitlab_ci_quota_failure,
 )
+from orchestack.forge.markers import with_handled_marker  # noqa: E402
 from orchestack.git_hygiene import (  # noqa: E402
     apply_pending_git_index_cleanup,
     assert_no_forbidden_staged_paths,
@@ -190,6 +192,7 @@ from orchestack.platform_compat import (  # noqa: E402
     ensure_utf8_stdio,
     executable_stem,
     find_executable,
+    https_proxy_endpoint,
     is_batch_shim,
     is_macos,
     is_windows,
@@ -264,6 +267,8 @@ BENIGN_IGNORED_PATTERNS = (
 )
 
 _LAST_RECONCILE_OPENED_PR = False
+# Set by `wait_for_pr_merge(single_pass=True)`: an open PR still awaits review or merge.
+_OPEN_PRS_REMAIN = False
 _ORIG_BUILTIN_INPUT = builtins.input
 
 CLI_DIR = Path.home() / ".gemini" / "antigravity-cli"
@@ -478,6 +483,57 @@ def get_agy_bin() -> str:
         )
         sys.exit(1)
     return agy
+
+
+def is_cloud_container() -> bool:
+    """True when the active config runs Orchestack in cloud-container mode (`D17`)."""
+    return bool(ACTIVE_CONFIG is not None and ACTIVE_CONFIG.cloud_container)
+
+
+def is_unsandboxed() -> bool:
+    """True when agent CLIs run without their sandbox and approval prompts (`D18`)."""
+    return bool(ACTIVE_CONFIG is not None and ACTIVE_CONFIG.unsandboxed)
+
+
+# Approval-bypass flags `agy` may list in its help, most specific first (`D18`).
+_AGY_BYPASS_FLAGS: tuple[str, ...] = ("--dangerously-skip-permissions", "--yolo")
+
+
+def _agy_sandbox_args(agy_bin: str) -> list[str]:
+    """Return `["--sandbox"]`, or with `--unsandboxed` (`D18`) the bypass flag agy lists.
+
+    agy's flags are not pinned here, so the bypass flag is taken from `agy --help`; when the
+    help lists none, the session only drops `--sandbox`.
+    """
+    if not is_unsandboxed():
+        return ["--sandbox"]
+    flags = probe_long_flags([agy_bin, "--help"]) or frozenset()
+    return [flag for flag in _AGY_BYPASS_FLAGS if flag in flags][:1]
+
+
+def _unsandboxed_startup_notes(backend_name: str, agent_bin: str | None) -> list[str]:
+    """Describe what `--unsandboxed` (`D18`) does for `backend_name`, with any caveats."""
+    if backend_name == "claude":
+        notes = ["claude runs with --dangerously-skip-permissions"]
+        geteuid = getattr(os, "geteuid", None)
+        if geteuid is not None and geteuid() == 0 and not os.environ.get("IS_SANDBOX"):
+            notes.append(
+                "WARNING: running as root. Claude Code refuses --dangerously-skip-permissions "
+                "for root outside environments that identify as sandboxes, so sessions will "
+                "fail. Run Orchestack as a non-root user, or drop --unsandboxed."
+            )
+        return notes
+    if backend_name == "codex":
+        return ["codex runs with --dangerously-bypass-approvals-and-sandbox"]
+    if agent_bin is None:
+        return ["agy runs without --sandbox"]
+    bypass = _agy_sandbox_args(agent_bin)
+    if bypass:
+        return [f"agy runs without --sandbox, with {bypass[0]}"]
+    return [
+        "agy runs without --sandbox. `agy --help` lists no known approval-bypass flag "
+        f"({', '.join(_AGY_BYPASS_FLAGS)}), so tool approvals still follow agy's settings."
+    ]
 
 
 def active_agent_backend_name() -> str:
@@ -1907,6 +1963,7 @@ def _make_github_forge(gh_bin: str = "gh") -> GitHubForge:
         run_cmd_fn=run_cmd,
         check_network_fn=check_network_connectivity,
         wait_network_fn=wait_for_network_connectivity,
+        rest_only=is_cloud_container(),
     )
 
 
@@ -1999,6 +2056,9 @@ def _update_pr_description_cmd(cli_bin: str, pr_number: int | str, body: str) ->
             [effective_bin, "mr", "update", str(pr_number), "--description", body, "--yes"],
             check=False,
         )
+    elif is_cloud_container():
+        # `gh pr edit` needs GraphQL; the REST-backed forge emulates it (D17).
+        _make_github_forge(cli_bin).update_pr_description(pr_number, body)
     else:
         body_args, body_stdin = gh_body_args(body)
         stdin_kwargs: dict[str, Any] = {"input": body_stdin} if body_stdin is not None else {}
@@ -2454,7 +2514,19 @@ NETWORK_AND_TRANSIENT_PATTERNS: list[tuple[str, str]] = list(_AGY_NETWORK_AND_TR
 
 
 def check_network_connectivity(timeout: float = 3.0) -> bool:
-    """Check if internet connectivity is available."""
+    """Check if internet connectivity is available.
+
+    In cloud-container mode (`D17`) outbound traffic may only be allowed through an HTTPS
+    proxy, so reaching the configured proxy counts as online.
+    """
+    if is_cloud_container():
+        proxy = https_proxy_endpoint()
+        if proxy is not None:
+            try:
+                with socket.create_connection(proxy, timeout=timeout):
+                    return True
+            except OSError:
+                return False
     targets = [("googleapis.com", 443), ("1.1.1.1", 53), ("8.8.8.8", 53)]
     for target, port in targets:
         try:
@@ -2541,7 +2613,14 @@ def _execute_backend_prompt_session(
     max_retries = 5
     turn_count = 1
     max_turns = 10
-    session_id: str | None = backend.get_latest_session_id(REPO_ROOT) if resume else None
+    session_id: str | None
+    if resume and is_cloud_container():
+        # Only resume a session this daemon started (D17): ~/.claude/projects (or the Codex
+        # sessions folder) in a cloud container can hold the transcripts of the agent session
+        # hosting Orchestack, and the "latest transcript" lookup would pick that one up.
+        session_id = _LAST_BACKEND_SESSION_ID
+    else:
+        session_id = backend.get_latest_session_id(REPO_ROOT) if resume else None
     last_denied_sig: tuple[str, str] | None = None
 
     while True:
@@ -2733,11 +2812,11 @@ def _build_agy_session_cmd(
     resume_session: bool = False,
     conv_id: str | None = None,
 ) -> list[str]:
-    """Construct sandboxed `agy` CLI command with per-repo `--settings`, `--log-file`, and `-r`."""
-    cmd = [
-        agy_bin,
-        "--sandbox",
-    ]
+    """Construct the `agy` CLI command with per-repo `--settings`, `--log-file`, and `-r`.
+
+    Sandboxed (`--sandbox`) unless `--unsandboxed` (`D18`) is set.
+    """
+    cmd = [agy_bin, *_agy_sandbox_args(agy_bin)]
     eff_settings = _effective_settings_file()
     eff_log = _effective_cli_log_file()
     if eff_settings != _DEFAULT_SETTINGS_FILE and eff_settings.is_file():
@@ -2756,6 +2835,13 @@ def _build_agy_session_cmd(
         cmd.extend(["--effort", effort])
     cmd.extend(["-p", prepend_execution_contract(prompt_text, repo_root=REPO_ROOT)])
     return cmd
+
+
+def _dry_run_backend_label(backend_name: str) -> str:
+    """Name the backend for dry-run logs, with its sandbox mode (`D18`)."""
+    if is_unsandboxed():
+        return f"{backend_name} (unsandboxed)"
+    return "agy (--sandbox)" if backend_name == "agy" else backend_name
 
 
 def execute_prompt_session(
@@ -2915,7 +3001,7 @@ def execute_prompt_session(
     _LAST_BACKEND_SESSION_ID = active_conv_id
     _LAST_BACKEND_RESPONSE = None
 
-    # Session launch using --sandbox (never --dangerously-skip-permissions)
+    # Session launch using --sandbox; only the opt-in --unsandboxed (D18) drops it.
     cmd = _build_agy_session_cmd(
         agy_bin,
         kickoff_prompt,
@@ -2934,7 +3020,13 @@ def execute_prompt_session(
             else ("Resuming" if resume else "Starting")
         )
     )
-    logger.info("%s sandboxed session for prompt %s (%s)...", action_label, prompt_path.name, title)
+    logger.info(
+        "%s %s session for prompt %s (%s)...",
+        action_label,
+        "unsandboxed" if is_unsandboxed() else "sandboxed",
+        prompt_path.name,
+        title,
+    )
     logger.info("Logging session transcript to: %s", log_file)
 
     is_first_turn = not resume
@@ -3954,8 +4046,37 @@ def ensure_pr_opened(
     return False
 
 
+# Cloud-container mode (D17): per-PR tracking state lives in a state comment on the PR.
+_CLOUD_PR_STATE: dict[str, dict[str, Any]] = {}
+_CLOUD_PR_STATE_COMMENT_IDS: dict[str, int | None] = {}
+_WARNED_GITLAB_CLOUD_STATE = False
+
+
+def _uses_cloud_pr_state() -> bool:
+    """True when per-PR tracking state is kept on GitHub instead of logs/pr_reviews.json."""
+    global _WARNED_GITLAB_CLOUD_STATE
+    if not is_cloud_container():
+        return False
+    if _is_gitlab_runtime():
+        if not _WARNED_GITLAB_CLOUD_STATE:
+            logger.warning(
+                "Cloud-container state is only stored on GitHub; using logs/pr_reviews.json "
+                "for this GitLab repository."
+            )
+            _WARNED_GITLAB_CLOUD_STATE = True
+        return False
+    return True
+
+
 def load_pr_tracking_data(pr_number: int | str) -> dict[str, Any]:
-    """Load tracking dictionary for a PR from logs/pr_reviews.json."""
+    """Load tracking dictionary for a PR from logs/pr_reviews.json (or GitHub in cloud mode)."""
+    if _uses_cloud_pr_state():
+        key = str(pr_number)
+        if key not in _CLOUD_PR_STATE:
+            state, comment_id = _make_github_forge().load_pr_state(pr_number)
+            _CLOUD_PR_STATE[key] = state
+            _CLOUD_PR_STATE_COMMENT_IDS[key] = comment_id
+        return dict(_CLOUD_PR_STATE[key])
     if not PR_REVIEWS_FILE.exists():
         return {}
     try:
@@ -3969,7 +4090,19 @@ def load_pr_tracking_data(pr_number: int | str) -> dict[str, Any]:
 
 
 def save_pr_tracking_data(pr_number: int | str, tracking_data: dict[str, Any]) -> None:
-    """Save tracking dictionary for a PR to logs/pr_reviews.json."""
+    """Save tracking dictionary for a PR to logs/pr_reviews.json (or GitHub in cloud mode)."""
+    if _uses_cloud_pr_state():
+        key = str(pr_number)
+        state = load_pr_tracking_data(pr_number)
+        state.update(tracking_data)
+        state["last_updated"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        _CLOUD_PR_STATE[key] = state
+        comment_id = _make_github_forge().save_pr_state(
+            pr_number, state, _CLOUD_PR_STATE_COMMENT_IDS.get(key)
+        )
+        if comment_id is not None:
+            _CLOUD_PR_STATE_COMMENT_IDS[key] = comment_id
+        return
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     data: dict[str, Any] = {}
     if PR_REVIEWS_FILE.exists():
@@ -4336,7 +4469,8 @@ def address_pr_feedback(
             refresh_stats=False,
         )
 
-    # 7. Post a detailed reply comment on PR/MR
+    # 7. Post a detailed reply comment on PR/MR, marking the handled IDs (D17)
+    handled_ids = [c["id"] for c in new_comments if c.get("id")]
     agent_summary = extract_latest_agent_summary()
     if is_phase_0000_prompt(prompt_path):
         pr_desc_candidate = (
@@ -4351,13 +4485,17 @@ def address_pr_feedback(
         questions = extract_phase_0000_questions(REPO_ROOT, agent_summary)
         if questions and not (IMPLEMENTED_DIR / prompt_path.name).is_file():
             comment_body = f"{DAEMON_TAG}\n\n{format_phase_0000_questions_comment(questions)}"
-            _make_active_forge(gh_bin).post_pr_comment(int(pr_number), comment_body)
+            _make_active_forge(gh_bin).post_pr_comment(
+                int(pr_number), with_handled_marker(comment_body, handled_ids)
+            )
         elif (IMPLEMENTED_DIR / prompt_path.name).is_file() or is_phase_0000_complete(
             REPO_ROOT, prompt_path
         ):
             completion_msg = format_phase_0000_completion_comment(REPO_ROOT)
             comment_body = f"{DAEMON_TAG}\n\n{completion_msg}"
-            _make_active_forge(gh_bin).post_pr_comment(int(pr_number), comment_body)
+            _make_active_forge(gh_bin).post_pr_comment(
+                int(pr_number), with_handled_marker(comment_body, handled_ids)
+            )
         else:
             commit_note = (
                 f"in commit `{current_sha}`"
@@ -4371,7 +4509,9 @@ def address_pr_feedback(
                 agent_summary_trunc = truncate_pr_comment(agent_summary)
                 comment_parts.append(f"### Findings & Response:\n{agent_summary_trunc}")
             comment_body = "\n\n".join(comment_parts)
-            _make_active_forge(gh_bin).post_pr_comment(int(pr_number), comment_body)
+            _make_active_forge(gh_bin).post_pr_comment(
+                int(pr_number), with_handled_marker(comment_body, handled_ids)
+            )
     else:
         commit_note = (
             f"in commit `{current_sha}`"
@@ -4389,7 +4529,9 @@ def address_pr_feedback(
             "Definition of Done checks (`make check`) passed locally. Ready for re-review."
         )
         comment_body = "\n\n".join(comment_parts)
-        _make_active_forge(gh_bin).post_pr_comment(int(pr_number), comment_body)
+        _make_active_forge(gh_bin).post_pr_comment(
+            int(pr_number), with_handled_marker(comment_body, handled_ids)
+        )
 
     # 8. Mark comment IDs as processed and reset attempt counter
     comment_ids = [c["id"] for c in new_comments if c.get("id")]
@@ -4632,7 +4774,9 @@ def address_ci_failure(
         comment_parts.append(
             "Local Definition of Done checks (`make check`) passed. Waiting for re-run."
         )
-        _make_active_forge(gh_bin).post_pr_comment(int(pr_number), "\n\n".join(comment_parts))
+        _make_active_forge(gh_bin).post_pr_comment(
+            int(pr_number), with_handled_marker("\n\n".join(comment_parts), [f"ci-run-{run_id}"])
+        )
         save_processed_comment_ids(pr_number, [f"ci-run-{run_id}"])
         return True
 
@@ -4766,7 +4910,7 @@ def address_ci_failure(
     comment_parts.append(
         f"Local Definition of Done checks (`{CHECK_CMD}`) passed. Waiting for re-run."
     )
-    comment_body = "\n\n".join(comment_parts)
+    comment_body = with_handled_marker("\n\n".join(comment_parts), [f"ci-run-{run_id}"])
     _make_active_forge(gh_bin).post_pr_comment(int(pr_number), comment_body)
 
     # 8. Record run_id as processed
@@ -4833,8 +4977,13 @@ def wait_for_pr_merge(
     agy_bin: str | None = None,
     model: str | None = None,
     effort: str | None = None,
+    single_pass: bool = False,
 ) -> float:
     """Wait until all blocking PRs are merged or closed.
+
+    With `single_pass` (cloud-container `--once`, `D17`) the open PR is checked exactly once:
+    review feedback and CI failures are handled, nothing sleeps, and the function returns
+    with `_OPEN_PRS_REMAIN` telling the caller whether a PR still awaits review or merge.
 
     Checks for unhandled reviewer feedback on open PRs, automatically resuming
     the session via agy -c to address comments and push fixes.
@@ -4842,15 +4991,26 @@ def wait_for_pr_merge(
     Uses exponential backoff up to max_interval.
     Returns total wait duration in seconds.
     """
+    global _OPEN_PRS_REMAIN
     start_wait_time = time.time()
     current_wait = poll_interval
     last_ci_state = None
     green_notified_prs: set[str] = set()
+    passes = 0
 
     try:
         while True:
+            if single_pass and passes:
+                _OPEN_PRS_REMAIN = True
+                logger.info(
+                    "Single pass complete: open PR(s) still need review or merge. Exiting "
+                    "(cloud-container --once)."
+                )
+                return time.time() - start_wait_time
+            passes += 1
             open_prs = get_open_prs(gh_bin)
             if not open_prs:
+                _OPEN_PRS_REMAIN = False
                 logger.info("No open pull requests pending. Ready for the next prompt.")
                 return time.time() - start_wait_time
 
@@ -4967,7 +5127,8 @@ def wait_for_pr_merge(
                                     max_auto_heal_attempts,
                                     wait_str,
                                 )
-                                time.sleep(current_wait)
+                                if not single_pass:
+                                    time.sleep(current_wait)
                                 current_wait = min(current_wait * 1.5, max_interval)
                                 continue
                     else:
@@ -5170,6 +5331,9 @@ def wait_for_pr_merge(
                     wait_str,
                     enter_hint,
                 )
+
+            if single_pass:
+                continue
 
             # Responsive sleep waking immediately if Enter is pressed on stdin or on Ctrl+C
             user_rechecked = _interruptible_sleep(current_wait)
@@ -5499,6 +5663,29 @@ def main() -> None:
         help="Do not require a docs/PR_DESCRIPTION.md file in Definition of Done",
     )
     parser.add_argument(
+        "--cloud-container",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Cloud-container mode: talk to GitHub only through `gh api` (REST), keep per-PR "
+            "state on GitHub, check connectivity through the HTTPS proxy, and make --once a "
+            "single non-blocking pass (default: off, or ORCHESTACK_CLOUD_CONTAINER / "
+            "cloud_container in .orchestack.toml)"
+        ),
+    )
+    parser.add_argument(
+        "--unsandboxed",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Run the agent CLI without its sandbox and approval prompts "
+            "(claude --dangerously-skip-permissions, codex "
+            "--dangerously-bypass-approvals-and-sandbox, agy without --sandbox). Only for "
+            "hosts that are already isolated (default: off, or ORCHESTACK_UNSANDBOXED / "
+            "unsandboxed in .orchestack.toml)"
+        ),
+    )
+    parser.add_argument(
         "--auto-whitelist",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -5604,6 +5791,8 @@ def main() -> None:
             args.no_require_learnings,
             args.no_require_pr_description,
             args.auto_whitelist is not None,
+            args.cloud_container is not None,
+            args.unsandboxed is not None,
             any(k.startswith("ORCHESTACK_") for k in os.environ),
             not os.environ.get("PYTEST_CURRENT_TEST"),
         )
@@ -5620,6 +5809,8 @@ def main() -> None:
                 require_learnings=False if args.no_require_learnings else None,
                 require_pr_description=False if args.no_require_pr_description else None,
                 auto_whitelist_collaborators=args.auto_whitelist,
+                cloud_container=args.cloud_container,
+                unsandboxed=args.unsandboxed,
             )
         except (ValueError, OSError) as exc:
             sys.stderr.write(f"Error: {exc}\n")
@@ -5649,14 +5840,24 @@ def main() -> None:
             )
         initialize_baseline_permissions()
 
-    logger.info("=== Blue Team Harness Daemon Started (Sandboxed) ===")
+    logger.info(
+        "=== Blue Team Harness Daemon Started (%s) ===",
+        "Unsandboxed" if is_unsandboxed() else "Sandboxed",
+    )
     logger.info("Repository root   : %s", REPO_ROOT)
     if is_gitlab:
         logger.info("GitLab CLI        : %s", gh_bin)
     else:
         logger.info("GitHub CLI        : %s", gh_bin)
+    logger.info("Runtime mode      : %s", "cloud-container" if is_cloud_container() else "local")
     logger.info("Agent backend     : %s", backend_name)
     logger.info("Agent CLI         : %s", agy_bin or "(dry-run mode)")
+    if is_unsandboxed():
+        logger.warning("Agent sandbox     : OFF (--unsandboxed)")
+        for note in _unsandboxed_startup_notes(backend_name, agy_bin):
+            logger.warning("  %s", note)
+    else:
+        logger.info("Agent sandbox     : on")
     logger.info("Model             : %s", args.model or "(CLI default)")
     logger.info("Reasoning Effort  : %s", effort_val or "(none)")
     logger.info(
@@ -5680,7 +5881,10 @@ def main() -> None:
                 break
 
             if not active_branch_candidate:
-                # Step 1: Wait for any currently open PRs to be merged with exponential backoff
+                # Step 1: Wait for any currently open PRs to be merged with exponential backoff.
+                # Cloud-container `--once` makes one non-blocking pass instead (D17).
+                single_pass = bool(args.once and is_cloud_container())
+                wait_kwargs: dict[str, Any] = {"single_pass": True} if single_pass else {}
                 wait_for_pr_merge(
                     gh_bin,
                     args.poll_interval,
@@ -5689,7 +5893,10 @@ def main() -> None:
                     agy_bin=agy_bin,
                     model=args.model,
                     effort=heal_effort_cli,
+                    **wait_kwargs,
                 )
+                if single_pass and _OPEN_PRS_REMAIN:
+                    break
 
                 # Step 2: Sync main
                 try:
@@ -5832,7 +6039,7 @@ def main() -> None:
             logger.info(
                 "[DRY-RUN] Would execute prompt '%s' with %s",
                 next_prompt.name,
-                "agy (--sandbox)" if backend_name == "agy" else backend_name,
+                _dry_run_backend_label(backend_name),
             )
             logger.info("[DRY-RUN] Dry run simulation completed.")
             break

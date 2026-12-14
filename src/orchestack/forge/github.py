@@ -14,6 +14,13 @@ from pathlib import Path
 from typing import Any
 
 from orchestack.forge.base import CICheckResult, PullRequestInfo, ReviewItem
+from orchestack.forge.gh_rest import GhRestError, GhRestTranslator, is_translated_gh_command
+from orchestack.forge.markers import (
+    extract_handled_ids,
+    is_state_comment,
+    parse_state_comment,
+    render_state_comment,
+)
 from orchestack.recovery import (
     clean_ci_job_trace,
     extract_security_findings_from_trace,
@@ -135,6 +142,7 @@ class GitHubForge:
         run_cmd_fn: RunCmdCallable | None = None,
         check_network_fn: Callable[[], bool] | None = None,
         wait_network_fn: Callable[[], bool] | None = None,
+        rest_only: bool = False,
     ) -> None:
         self.repo_root = repo_root
         self.gh_bin = gh_bin
@@ -142,6 +150,13 @@ class GitHubForge:
         self._run_cmd_fn: RunCmdCallable = run_cmd_fn or _default_run_cmd
         self._check_network_fn = check_network_fn
         self._wait_network_fn = wait_network_fn
+        # Cloud-container mode (D17): emulate GraphQL-backed `gh pr`/`gh repo view` via REST.
+        self.rest_only = rest_only
+        self._rest = (
+            GhRestTranslator(self._run_cmd_fn, gh_bin=gh_bin, repo_root=repo_root)
+            if rest_only
+            else None
+        )
 
     def _run_cmd(
         self,
@@ -150,6 +165,11 @@ class GitHubForge:
         check: bool = False,
         input: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        if self._rest is not None and is_translated_gh_command(cmd):
+            res = self._rest.run(cmd, input=input)
+            if check and res.returncode != 0:
+                raise subprocess.CalledProcessError(res.returncode, cmd, res.stdout, res.stderr)
+            return res
         if input is not None:
             return self._run_cmd_fn(cmd, input=input, check=check)
         return self._run_cmd_fn(cmd, check=check)
@@ -757,6 +777,12 @@ class GitHubForge:
             try:
                 pr_data = json.loads(view_res.stdout)
 
+                # IDs listed in handled markers of Orchestack's own replies are processed (D17).
+                for c in pr_data.get("comments", []):
+                    marker_body = str(c.get("body") or "")
+                    if self._is_daemon_body(marker_body):
+                        processed_set |= extract_handled_ids(marker_body)
+
                 # Check conversation comments
                 for c in pr_data.get("comments", []):
                     cid = str(c.get("id") or "")
@@ -906,6 +932,73 @@ class GitHubForge:
                 )
             )
         return items
+
+    def _rest_client(self) -> GhRestTranslator:
+        if self._rest is not None:
+            return self._rest
+        return GhRestTranslator(self._run_cmd_fn, gh_bin=self.gh_bin, repo_root=self.repo_root)
+
+    def load_pr_state(self, pr_number: int | str) -> tuple[dict[str, Any], int | None]:
+        """Read cloud-container per-PR state from the PR's state comment (`D17`).
+
+        Returns `(state, state_comment_id)`. Only comments written by the authenticated
+        account count, so other participants cannot forge state. IDs from handled markers in
+        Orchestack's own replies are merged into `processed_ids`.
+        """
+        client = self._rest_client()
+        try:
+            user = client.api("GET", "user") or {}
+            login = str(user.get("login") or "")
+            comments = client.paginate(f"repos/{{owner}}/{{repo}}/issues/{pr_number}/comments")
+        except GhRestError as exc:
+            logger.warning("Could not read Orchestack state for PR #%s: %s", pr_number, exc)
+            return {}, None
+        state: dict[str, Any] = {}
+        state_comment_id: int | None = None
+        handled: set[str] = set()
+        for c in comments:
+            if not isinstance(c, dict):
+                continue
+            body = str(c.get("body") or "")
+            author = str((c.get("user") or {}).get("login") or "")
+            if login and author != login:
+                continue
+            if is_state_comment(body):
+                state = parse_state_comment(body)
+                raw_id = c.get("id")
+                state_comment_id = int(raw_id) if isinstance(raw_id, int) else None
+            elif self._is_daemon_body(body):
+                handled |= extract_handled_ids(body)
+        if handled:
+            known = {str(i) for i in state.get("processed_ids", [])}
+            state["processed_ids"] = sorted(known | handled)
+        return state, state_comment_id
+
+    def save_pr_state(
+        self,
+        pr_number: int | str,
+        state: dict[str, Any],
+        state_comment_id: int | None = None,
+    ) -> int | None:
+        """Create or update the PR's state comment; returns its ID (None on failure)."""
+        client = self._rest_client()
+        body = render_state_comment(self.daemon_tag, state)
+        try:
+            if state_comment_id is not None:
+                client.api(
+                    "PATCH",
+                    f"repos/{{owner}}/{{repo}}/issues/comments/{state_comment_id}",
+                    body={"body": body},
+                )
+                return state_comment_id
+            created = client.api(
+                "POST", f"repos/{{owner}}/{{repo}}/issues/{pr_number}/comments", body={"body": body}
+            )
+            raw_id = (created or {}).get("id")
+            return int(raw_id) if isinstance(raw_id, int) else None
+        except GhRestError as exc:
+            logger.warning("Could not save Orchestack state for PR #%s: %s", pr_number, exc)
+            return None
 
     def post_pr_comment(self, pr_number: int, body: str) -> bool:
         """Post a comment to `pr_number`, truncating bodies over 60,000 chars (`B4`)."""

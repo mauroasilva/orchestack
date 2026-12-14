@@ -457,9 +457,43 @@ def parse_claude_permission_denials(
     return denials
 
 
+# Claude Code governs every built-in file-writing tool with `Edit(...)` rules; a `Write(path)`
+# rule never matches, so a whitelisted write would be denied again on resume.
+_CLAUDE_FILE_EDIT_TOOLS = frozenset({"write", "edit", "multiedit", "notebookedit"})
+_TOOL_WITH_SPECIFIER_RE = re.compile(r"^([A-Za-z0-9_]+)\((.*)\)$", re.DOTALL)
+_WINDOWS_ABS_PATH_RE = re.compile(r"^([A-Za-z]):[\\/](.*)$", re.DOTALL)
+
+
+def claude_path_specifier(path: str) -> str:
+    """Return `path` in Claude Code permission-rule form.
+
+    In Claude Code rules `/x` is relative to the settings file and `//x` is an absolute
+    path, and Windows paths are matched in POSIX form (`C:\\x` -> `//c/x`). Relative,
+    `~/` and `//` paths are returned unchanged.
+    """
+    cleaned = path.strip()
+    windows = _WINDOWS_ABS_PATH_RE.match(cleaned)
+    if windows:
+        return f"//{windows.group(1).lower()}/{windows.group(2).replace(chr(92), '/')}"
+    if cleaned.startswith("/") and not cleaned.startswith("//"):
+        return f"/{cleaned}"
+    return cleaned
+
+
 def format_claude_allow_rule(denial: PermissionDenial) -> str:
     """Format a `PermissionDenial` into a Claude Code `permissions.allow` rule."""
-    tool_lower = denial.tool_name.strip().lower()
+    tool_name = denial.tool_name.strip()
+    resource = denial.resource.strip() if denial.resource else ""
+    with_specifier = _TOOL_WITH_SPECIFIER_RE.match(tool_name)
+    if with_specifier:
+        tool_name, resource = with_specifier.group(1), with_specifier.group(2).strip()
+    tool_lower = tool_name.lower()
+    if tool_lower in _CLAUDE_FILE_EDIT_TOOLS:
+        has_path = resource and resource.lower() != tool_lower
+        return f"Edit({claude_path_specifier(resource)})" if has_path else "Edit"
+    if tool_lower == "read":
+        has_path = resource and resource.lower() != tool_lower
+        return f"Read({claude_path_specifier(resource)})" if has_path else "Read"
     if tool_lower in {"webfetch", "web_fetch", "read_url", "fetch"}:
         return "WebFetch"
     if tool_lower in {"bash", "command", "run_command"}:
@@ -517,6 +551,9 @@ def whitelist_claude_denial_in_settings(
         return False, rule
 
 
+CLAUDE_BYPASS_FLAG = "--dangerously-skip-permissions"
+
+
 class ClaudeCodeAgent:
     """`AgentBackend` implementation for the Anthropic Claude Code (`claude`) CLI."""
 
@@ -530,9 +567,12 @@ class ClaudeCodeAgent:
         extra_args: Sequence[str] | None = None,
         projects_dir: Path | None = None,
         cli_log_path: Path | None = None,
+        unsandboxed: bool = False,
     ) -> None:
         self.claude_bin = claude_bin
         self.model = model
+        # D18: opt-in `--dangerously-skip-permissions`; off by default.
+        self.unsandboxed = unsandboxed
         self._allowed_tools: list[str] = list(allowed_tools) if allowed_tools else []
         self.extra_args: list[str] = list(extra_args) if extra_args else []
         self.projects_dir = projects_dir or DEFAULT_CLAUDE_PROJECTS_DIR
@@ -585,6 +625,8 @@ class ClaudeCodeAgent:
         if session_id:
             cmd.extend(["--resume", session_id])
         cmd.extend(["--output-format", "stream-json", "--verbose"])
+        if self.unsandboxed:
+            cmd.append(CLAUDE_BYPASS_FLAG)
         if self.model:
             cmd.extend(["--model", self.model])
         if self._allowed_tools:

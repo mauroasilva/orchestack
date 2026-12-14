@@ -620,3 +620,24 @@ def test_daemon_runner_execute_prompt_session_with_claude_backend(
     assert turn_calls[1][1] == "claude-sess-42"
     assert "Bash(make:*)" in backend.get_allowed_tools()
     assert dr.extract_latest_agent_summary() == "Implemented 0005 and verified make check."
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "resource", "rule"),
+    [
+        # Claude Code only honours Edit(...) rules for file writes, and `//` marks an absolute
+        # path (`/x` is relative to the settings file). Verified against the `claude` CLI.
+        ("Write", "/repo/docs/LICENSE-HEADER.md", "Edit(//repo/docs/LICENSE-HEADER.md)"),
+        ("Write(/repo/a.md)", "", "Edit(//repo/a.md)"),
+        ("MultiEdit", "/repo/src/b.py", "Edit(//repo/src/b.py)"),
+        ("NotebookEdit", "notebooks/n.ipynb", "Edit(notebooks/n.ipynb)"),
+        ("Edit", "src/foo.py", "Edit(src/foo.py)"),
+        ("Edit", "//already/absolute.py", "Edit(//already/absolute.py)"),
+        ("Write", "C:\\Users\\me\\repo\\a.md", "Edit(//c/Users/me/repo/a.md)"),
+        ("Read", "/etc/hosts", "Read(//etc/hosts)"),
+        ("Write", "", "Edit"),
+    ],
+)
+def test_file_write_denials_become_edit_rules(tool_name: str, resource: str, rule: str) -> None:
+    denial = PermissionDenial(tool_name=tool_name, resource=resource)
+    assert format_claude_allow_rule(denial) == rule

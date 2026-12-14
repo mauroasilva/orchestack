@@ -429,7 +429,10 @@ def test_codex_turn_reads_prompt_from_stdin_on_windows(
     agent = CodexAgent(codex_bin="C:\\tools\\codex.exe", repo_root=tmp_path)
     agent.run_turn(PROMPT, repo_root=tmp_path, session_id=session_id)
 
-    cmd = calls[0]["cmd"]
+    # The first call may be the `codex exec [resume] --help` flag probe (D18).
+    turn_calls = [c for c in calls if "--help" not in c["cmd"]]
+    assert len(turn_calls) == 1
+    cmd = turn_calls[0]["cmd"]
     expected_head = (
         ["C:\\tools\\codex.exe", "exec", "resume", "th-1", "-"]
         if session_id
@@ -437,7 +440,7 @@ def test_codex_turn_reads_prompt_from_stdin_on_windows(
     )
     assert cmd[: len(expected_head)] == expected_head
     assert PROMPT not in cmd
-    assert calls[0]["input"] == PROMPT
+    assert turn_calls[0]["input"] == PROMPT
 
 
 # --- daemon integration -------------------------------------------------------------------
