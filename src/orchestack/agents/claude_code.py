@@ -551,6 +551,9 @@ def whitelist_claude_denial_in_settings(
         return False, rule
 
 
+CLAUDE_BYPASS_FLAG = "--dangerously-skip-permissions"
+
+
 class ClaudeCodeAgent:
     """`AgentBackend` implementation for the Anthropic Claude Code (`claude`) CLI."""
 
@@ -564,9 +567,12 @@ class ClaudeCodeAgent:
         extra_args: Sequence[str] | None = None,
         projects_dir: Path | None = None,
         cli_log_path: Path | None = None,
+        unsandboxed: bool = False,
     ) -> None:
         self.claude_bin = claude_bin
         self.model = model
+        # D18: opt-in `--dangerously-skip-permissions`; off by default.
+        self.unsandboxed = unsandboxed
         self._allowed_tools: list[str] = list(allowed_tools) if allowed_tools else []
         self.extra_args: list[str] = list(extra_args) if extra_args else []
         self.projects_dir = projects_dir or DEFAULT_CLAUDE_PROJECTS_DIR
@@ -619,6 +625,8 @@ class ClaudeCodeAgent:
         if session_id:
             cmd.extend(["--resume", session_id])
         cmd.extend(["--output-format", "stream-json", "--verbose"])
+        if self.unsandboxed:
+            cmd.append(CLAUDE_BYPASS_FLAG)
         if self.model:
             cmd.extend(["--model", self.model])
         if self._allowed_tools:

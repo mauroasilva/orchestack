@@ -60,6 +60,22 @@ In both modes, every reply Orchestack posts after handling review comments or a 
 uv run orchestack run --repo /path/to/target-repo --agent claude --cloud-container --once
 ```
 
+### Unsandboxed Agents (`--unsandboxed`)
+
+By default, agent sessions run sandboxed: when the agent CLI denies a tool, Orchestack adds an allow rule and resumes the session, which costs a turn per denied tool. On a host that is already isolated, such as a throwaway cloud container or VM, `--unsandboxed` (or `ORCHESTACK_UNSANDBOXED=1`, or `unsandboxed = true` in `.orchestack.toml`) skips that step:
+
+| Agent | Sandboxed (default) | `--unsandboxed` |
+| :--- | :--- | :--- |
+| `claude` | Allow rules via `--allowedTools` and `.claude/settings.local.json` | `--dangerously-skip-permissions` |
+| `codex` | `--full-auto`, or `--approve-for-me` on Codex CLIs without it | `--dangerously-bypass-approvals-and-sandbox` |
+| `agy` | `--sandbox` | No `--sandbox`; adds `--dangerously-skip-permissions` or `--yolo` if `agy --help` lists one |
+
+The agent can then run any command and change any file the Orchestack user can, so use it only where that is acceptable. Claude Code refuses `--dangerously-skip-permissions` for root unless the environment identifies itself as a sandbox; Orchestack warns at startup if every session would be refused.
+
+```bash
+uv run orchestack run --repo /path/to/target-repo --agent claude --cloud-container --unsandboxed --once
+```
+
 ---
 
 ## Installation
@@ -233,6 +249,7 @@ backend = "agy"
 - `--resume` / `--fresh` — Resume an existing session on the active branch or force a clean start.
 - `--auto-whitelist` / `--no-auto-whitelist` — Enable or disable automatic collaborator whitelisting for PR/MR review feedback.
 - `--cloud-container` / `--no-cloud-container` — Cloud-container mode (`ORCHESTACK_CLOUD_CONTAINER`); see [Cloud-Container Mode](#cloud-container-mode---cloud-container). Also accepted by `status` and `doctor`.
+- `--unsandboxed` / `--no-unsandboxed` — Run the agent CLI without its sandbox and approval prompts (`ORCHESTACK_UNSANDBOXED`); see [Unsandboxed Agents](#unsandboxed-agents---unsandboxed). `status` shows the configured setting.
 
 ---
 

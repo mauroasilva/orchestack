@@ -205,6 +205,10 @@ class RepoConfig:
     # Cloud-container mode (D17): GitHub via `gh api` REST only, per-PR state on GitHub,
     # proxy-aware connectivity checks, and a non-blocking `--once`.
     cloud_container: bool = False
+    # Unsandboxed agents (D18): run the agent CLI with its permission/sandbox bypass flag
+    # (`claude --dangerously-skip-permissions`, `codex --dangerously-bypass-approvals-and-sandbox`,
+    # `agy` without `--sandbox`). Opt-in only; meant for hosts that are already isolated.
+    unsandboxed: bool = False
 
     def __post_init__(self) -> None:
         self.repo_root = Path(self.repo_root).resolve()
@@ -335,6 +339,7 @@ def load_repo_config(
     heal_effort: str | None = None,
     auto_merge_base_branch: bool | None = None,
     cloud_container: bool | None = None,
+    unsandboxed: bool | None = None,
     env: Mapping[str, str] | None = None,
 ) -> RepoConfig:
     """Load `RepoConfig` with precedence: CLI > `ORCHESTACK_*` env > `.orchestack.toml`."""
@@ -602,6 +607,18 @@ def load_repo_config(
     else:
         final_cloud_container = False
 
+    if unsandboxed is not None:
+        final_unsandboxed = unsandboxed
+    elif "ORCHESTACK_UNSANDBOXED" in environ:
+        final_unsandboxed = _parse_bool_env(
+            environ["ORCHESTACK_UNSANDBOXED"],
+            "ORCHESTACK_UNSANDBOXED",
+        )
+    elif "unsandboxed" in toml_data:
+        final_unsandboxed = bool(toml_data["unsandboxed"])
+    else:
+        final_unsandboxed = False
+
     return RepoConfig(
         repo_root=resolved_root,
         base_branch=final_base_branch,
@@ -628,6 +645,7 @@ def load_repo_config(
         heal_effort=final_heal_effort,
         auto_merge_base_branch=final_auto_merge_base,
         cloud_container=final_cloud_container,
+        unsandboxed=final_unsandboxed,
     )
 
 

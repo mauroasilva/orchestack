@@ -147,6 +147,7 @@ def run_daemon(
     no_require_learnings: bool = False,
     no_require_pr_description: bool = False,
     cloud_container: bool | None = None,
+    unsandboxed: bool | None = None,
 ) -> None:
     """Configure runtime and invoke `daemon_runner.main()` with constructed CLI arguments."""
     target_root = _resolve_repo_dir(repo)
@@ -161,6 +162,7 @@ def run_daemon(
         require_pr_description=False if no_require_pr_description else None,
         auto_whitelist_collaborators=auto_whitelist,
         cloud_container=cloud_container,
+        unsandboxed=unsandboxed,
     )
     daemon_mod = _load_daemon_runner_module()
     configure_runtime(cfg)
@@ -188,6 +190,10 @@ def run_daemon(
         argv.append("--cloud-container")
     elif cloud_container is False:
         argv.append("--no-cloud-container")
+    if unsandboxed is True:
+        argv.append("--unsandboxed")
+    elif unsandboxed is False:
+        argv.append("--no-unsandboxed")
     if interval is not None:
         argv.extend(["--poll-interval", str(interval)])
     if max_poll_interval is not None:
@@ -431,6 +437,7 @@ def collect_repo_status(
         "configured_forge": config.forge_type,
         "agent": detected_agent,
         "runtime": "cloud-container" if config.cloud_container else "local",
+        "agent_sandbox": "off (unsandboxed)" if config.unsandboxed else "on",
         "configured_agent": config.agent_type,
         "daemon_locked": daemon_locked,
         "lock_file": str(config.lock_file),
@@ -721,6 +728,17 @@ def main_callback(
             ),
         ),
     ] = None,
+    unsandboxed: Annotated[
+        bool | None,
+        typer.Option(
+            "--unsandboxed/--no-unsandboxed",
+            help=(
+                "Run the agent CLI without its sandbox and approval prompts (claude "
+                "--dangerously-skip-permissions, codex --dangerously-bypass-approvals-and-"
+                "sandbox, agy without --sandbox). Only on hosts that are already isolated."
+            ),
+        ),
+    ] = None,
     dry_run: Annotated[
         bool,
         typer.Option("--dry-run", help="Simulate daemon loop without invoking the agent."),
@@ -773,6 +791,7 @@ def main_callback(
             interval is not None,
             auto_whitelist is not None,
             cloud_container is not None,
+            unsandboxed is not None,
             base_branch is not None,
             branch_prefix is not None,
             check_cmd is not None,
@@ -792,6 +811,7 @@ def main_callback(
                 interval=interval,
                 auto_whitelist=auto_whitelist,
                 cloud_container=cloud_container,
+                unsandboxed=unsandboxed,
                 dry_run=dry_run,
                 base_branch=base_branch,
                 branch_prefix=branch_prefix,
@@ -851,6 +871,17 @@ def run_cmd_entry(
             ),
         ),
     ] = None,
+    unsandboxed: Annotated[
+        bool | None,
+        typer.Option(
+            "--unsandboxed/--no-unsandboxed",
+            help=(
+                "Run the agent CLI without its sandbox and approval prompts (claude "
+                "--dangerously-skip-permissions, codex --dangerously-bypass-approvals-and-"
+                "sandbox, agy without --sandbox). Only on hosts that are already isolated."
+            ),
+        ),
+    ] = None,
     dry_run: Annotated[
         bool,
         typer.Option("--dry-run", help="Simulate daemon loop without invoking the agent."),
@@ -894,6 +925,7 @@ def run_cmd_entry(
             interval=interval,
             auto_whitelist=auto_whitelist,
             cloud_container=cloud_container,
+            unsandboxed=unsandboxed,
             dry_run=dry_run,
             base_branch=base_branch,
             branch_prefix=branch_prefix,
@@ -990,6 +1022,7 @@ def status_cmd_entry(
     typer.echo(f"  Forge provider  : {status_data['forge']}")
     typer.echo(f"  Agent backend   : {status_data['agent']}")
     typer.echo(f"  Runtime mode    : {status_data['runtime']}")
+    typer.echo(f"  Agent sandbox   : {status_data['agent_sandbox']}")
     typer.echo(f"  Daemon lock     : {lock_str} ({status_data['lock_file']})")
     typer.echo(f"  Implemented     : {status_data['implemented_count']} prompt(s)")
     typer.echo(f"  Queued          : {status_data['queued_count']} prompt(s)")

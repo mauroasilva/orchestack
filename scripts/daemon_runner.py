@@ -113,6 +113,7 @@ from orchestack.agents.antigravity import (  # noqa: E402
 )
 from orchestack.agents.base import AgentBackend  # noqa: E402
 from orchestack.agents.claude_code import ClaudeCodeAgent  # noqa: E402
+from orchestack.agents.cli_flags import probe_long_flags  # noqa: E402
 from orchestack.agents.codex import CodexAgent  # noqa: E402
 from orchestack.agents.factory import (  # noqa: E402
     create_agent_backend,
@@ -487,6 +488,52 @@ def get_agy_bin() -> str:
 def is_cloud_container() -> bool:
     """True when the active config runs Orchestack in cloud-container mode (`D17`)."""
     return bool(ACTIVE_CONFIG is not None and ACTIVE_CONFIG.cloud_container)
+
+
+def is_unsandboxed() -> bool:
+    """True when agent CLIs run without their sandbox and approval prompts (`D18`)."""
+    return bool(ACTIVE_CONFIG is not None and ACTIVE_CONFIG.unsandboxed)
+
+
+# Approval-bypass flags `agy` may list in its help, most specific first (`D18`).
+_AGY_BYPASS_FLAGS: tuple[str, ...] = ("--dangerously-skip-permissions", "--yolo")
+
+
+def _agy_sandbox_args(agy_bin: str) -> list[str]:
+    """Return `["--sandbox"]`, or with `--unsandboxed` (`D18`) the bypass flag agy lists.
+
+    agy's flags are not pinned here, so the bypass flag is taken from `agy --help`; when the
+    help lists none, the session only drops `--sandbox`.
+    """
+    if not is_unsandboxed():
+        return ["--sandbox"]
+    flags = probe_long_flags([agy_bin, "--help"]) or frozenset()
+    return [flag for flag in _AGY_BYPASS_FLAGS if flag in flags][:1]
+
+
+def _unsandboxed_startup_notes(backend_name: str, agent_bin: str | None) -> list[str]:
+    """Describe what `--unsandboxed` (`D18`) does for `backend_name`, with any caveats."""
+    if backend_name == "claude":
+        notes = ["claude runs with --dangerously-skip-permissions"]
+        geteuid = getattr(os, "geteuid", None)
+        if geteuid is not None and geteuid() == 0 and not os.environ.get("IS_SANDBOX"):
+            notes.append(
+                "WARNING: running as root. Claude Code refuses --dangerously-skip-permissions "
+                "for root outside environments that identify as sandboxes, so sessions will "
+                "fail. Run Orchestack as a non-root user, or drop --unsandboxed."
+            )
+        return notes
+    if backend_name == "codex":
+        return ["codex runs with --dangerously-bypass-approvals-and-sandbox"]
+    if agent_bin is None:
+        return ["agy runs without --sandbox"]
+    bypass = _agy_sandbox_args(agent_bin)
+    if bypass:
+        return [f"agy runs without --sandbox, with {bypass[0]}"]
+    return [
+        "agy runs without --sandbox. `agy --help` lists no known approval-bypass flag "
+        f"({', '.join(_AGY_BYPASS_FLAGS)}), so tool approvals still follow agy's settings."
+    ]
 
 
 def active_agent_backend_name() -> str:
@@ -2765,11 +2812,11 @@ def _build_agy_session_cmd(
     resume_session: bool = False,
     conv_id: str | None = None,
 ) -> list[str]:
-    """Construct sandboxed `agy` CLI command with per-repo `--settings`, `--log-file`, and `-r`."""
-    cmd = [
-        agy_bin,
-        "--sandbox",
-    ]
+    """Construct the `agy` CLI command with per-repo `--settings`, `--log-file`, and `-r`.
+
+    Sandboxed (`--sandbox`) unless `--unsandboxed` (`D18`) is set.
+    """
+    cmd = [agy_bin, *_agy_sandbox_args(agy_bin)]
     eff_settings = _effective_settings_file()
     eff_log = _effective_cli_log_file()
     if eff_settings != _DEFAULT_SETTINGS_FILE and eff_settings.is_file():
@@ -2788,6 +2835,13 @@ def _build_agy_session_cmd(
         cmd.extend(["--effort", effort])
     cmd.extend(["-p", prepend_execution_contract(prompt_text, repo_root=REPO_ROOT)])
     return cmd
+
+
+def _dry_run_backend_label(backend_name: str) -> str:
+    """Name the backend for dry-run logs, with its sandbox mode (`D18`)."""
+    if is_unsandboxed():
+        return f"{backend_name} (unsandboxed)"
+    return "agy (--sandbox)" if backend_name == "agy" else backend_name
 
 
 def execute_prompt_session(
@@ -2947,7 +3001,7 @@ def execute_prompt_session(
     _LAST_BACKEND_SESSION_ID = active_conv_id
     _LAST_BACKEND_RESPONSE = None
 
-    # Session launch using --sandbox (never --dangerously-skip-permissions)
+    # Session launch using --sandbox; only the opt-in --unsandboxed (D18) drops it.
     cmd = _build_agy_session_cmd(
         agy_bin,
         kickoff_prompt,
@@ -2966,7 +3020,13 @@ def execute_prompt_session(
             else ("Resuming" if resume else "Starting")
         )
     )
-    logger.info("%s sandboxed session for prompt %s (%s)...", action_label, prompt_path.name, title)
+    logger.info(
+        "%s %s session for prompt %s (%s)...",
+        action_label,
+        "unsandboxed" if is_unsandboxed() else "sandboxed",
+        prompt_path.name,
+        title,
+    )
     logger.info("Logging session transcript to: %s", log_file)
 
     is_first_turn = not resume
@@ -5614,6 +5674,18 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--unsandboxed",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Run the agent CLI without its sandbox and approval prompts "
+            "(claude --dangerously-skip-permissions, codex "
+            "--dangerously-bypass-approvals-and-sandbox, agy without --sandbox). Only for "
+            "hosts that are already isolated (default: off, or ORCHESTACK_UNSANDBOXED / "
+            "unsandboxed in .orchestack.toml)"
+        ),
+    )
+    parser.add_argument(
         "--auto-whitelist",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -5720,6 +5792,7 @@ def main() -> None:
             args.no_require_pr_description,
             args.auto_whitelist is not None,
             args.cloud_container is not None,
+            args.unsandboxed is not None,
             any(k.startswith("ORCHESTACK_") for k in os.environ),
             not os.environ.get("PYTEST_CURRENT_TEST"),
         )
@@ -5737,6 +5810,7 @@ def main() -> None:
                 require_pr_description=False if args.no_require_pr_description else None,
                 auto_whitelist_collaborators=args.auto_whitelist,
                 cloud_container=args.cloud_container,
+                unsandboxed=args.unsandboxed,
             )
         except (ValueError, OSError) as exc:
             sys.stderr.write(f"Error: {exc}\n")
@@ -5766,7 +5840,10 @@ def main() -> None:
             )
         initialize_baseline_permissions()
 
-    logger.info("=== Blue Team Harness Daemon Started (Sandboxed) ===")
+    logger.info(
+        "=== Blue Team Harness Daemon Started (%s) ===",
+        "Unsandboxed" if is_unsandboxed() else "Sandboxed",
+    )
     logger.info("Repository root   : %s", REPO_ROOT)
     if is_gitlab:
         logger.info("GitLab CLI        : %s", gh_bin)
@@ -5775,6 +5852,12 @@ def main() -> None:
     logger.info("Runtime mode      : %s", "cloud-container" if is_cloud_container() else "local")
     logger.info("Agent backend     : %s", backend_name)
     logger.info("Agent CLI         : %s", agy_bin or "(dry-run mode)")
+    if is_unsandboxed():
+        logger.warning("Agent sandbox     : OFF (--unsandboxed)")
+        for note in _unsandboxed_startup_notes(backend_name, agy_bin):
+            logger.warning("  %s", note)
+    else:
+        logger.info("Agent sandbox     : on")
     logger.info("Model             : %s", args.model or "(CLI default)")
     logger.info("Reasoning Effort  : %s", effort_val or "(none)")
     logger.info(
@@ -5956,7 +6039,7 @@ def main() -> None:
             logger.info(
                 "[DRY-RUN] Would execute prompt '%s' with %s",
                 next_prompt.name,
-                "agy (--sandbox)" if backend_name == "agy" else backend_name,
+                _dry_run_backend_label(backend_name),
             )
             logger.info("[DRY-RUN] Dry run simulation completed.")
             break

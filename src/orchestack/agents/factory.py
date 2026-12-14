@@ -47,8 +47,15 @@ def create_agent_backend(
     sandbox_mode: str | None = None,
     full_auto: bool = True,
     add_dirs: Sequence[str] | None = None,
+    unsandboxed: bool | None = None,
 ) -> AgentBackend:
-    """Instantiate `AntigravityAgent`, `ClaudeCodeAgent`, or `CodexAgent` from `config`."""
+    """Instantiate `AntigravityAgent`, `ClaudeCodeAgent`, or `CodexAgent` from `config`.
+
+    `unsandboxed` (`D18`) defaults to `config.unsandboxed`. The `agy` daemon session drops
+    `--sandbox` itself (`daemon_runner._build_agy_session_cmd`).
+    """
+    if unsandboxed is None:
+        unsandboxed = config.unsandboxed if isinstance(config, RepoConfig) else False
     if isinstance(config, RepoConfig):
         raw_name = config.agent_backend or config.agent_type or "agy"
         resolved_root = repo_root or config.repo_root
@@ -81,6 +88,7 @@ def create_agent_backend(
             model=model,
             allowed_tools=allowed_tools,
             cli_log_path=cli_log_path,
+            unsandboxed=unsandboxed,
         )
     return CodexAgent(
         codex_bin=agent_bin or "codex",
@@ -90,4 +98,5 @@ def create_agent_backend(
         add_dirs=add_dirs,
         repo_root=resolved_root,
         cli_log_path=cli_log_path,
+        unsandboxed=unsandboxed,
     )
