@@ -427,7 +427,7 @@ def test_multi_repo_telemetry_and_stats_isolation(tmp_path: Path) -> None:
 
     from orchestack.telemetry.reporter import FOUNDATIONAL_SESSIONS, update_implementation_stats
 
-    sim_repo = tmp_path / "vmo2-sim-swap-app"
+    sim_repo = tmp_path / "sample-app"
     legacy_repo = tmp_path / "LegacyApp" / "app"
     for r in (sim_repo, legacy_repo):
         (r / "prompts" / "implemented").mkdir(parents=True)
@@ -467,7 +467,7 @@ def test_multi_repo_telemetry_and_stats_isolation(tmp_path: Path) -> None:
                 "",
                 0,
                 0,
-                "Sim Swap 0001",
+                "Sample App 0001",
             ),
         )
         con.execute(

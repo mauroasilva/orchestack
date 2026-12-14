@@ -769,8 +769,8 @@ def test_multi_repo_conversation_isolation_and_recovery(tmp_path: Path) -> None:
 
     code_dir = tmp_path / "Code"
     legacy_repo = code_dir / "LegacyApp" / "app"
-    sim_repo = code_dir / "vmo2-sim-swap-app"
-    verify_repo = code_dir / "vmo2-verify-app"
+    sim_repo = code_dir / "sample-app"
+    verify_repo = code_dir / "verify-app"
     for r in (legacy_repo, sim_repo, verify_repo):
         (r / "prompts" / "queued").mkdir(parents=True)
         (r / "prompts" / "implemented").mkdir(parents=True)
@@ -817,7 +817,7 @@ def test_multi_repo_conversation_isolation_and_recovery(tmp_path: Path) -> None:
                 "",
             ),
         )
-        # Sim-swap 0003 (older) and 0004 (active at t=3000)
+        # Sample app 0003 (older) and 0004 (active at t=3000)
         con.execute(
             "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
@@ -844,7 +844,7 @@ def test_multi_repo_conversation_isolation_and_recovery(tmp_path: Path) -> None:
                 "",
             ),
         )
-        # Subagent inside sim-swap 0004 (newer timestamp, must be ignored as top-level session)
+        # Subagent inside sample app 0004 (newer timestamp, must be ignored as top-level session)
         con.execute(
             "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
@@ -932,7 +932,7 @@ def test_multi_repo_conversation_isolation_and_recovery(tmp_path: Path) -> None:
         mtime=t_start + 182.0,
     )
 
-    # 1. Repo-scoped lookup for vmo2-sim-swap-app ignores newer conv-legacy-0015 AND subagent
+    # 1. Repo-scoped lookup for sample-app ignores newer conv-legacy-0015 AND subagent
     assert (
         get_latest_conversation_id(
             since_timestamp=t_start,
@@ -943,7 +943,7 @@ def test_multi_repo_conversation_isolation_and_recovery(tmp_path: Path) -> None:
         == "conv-sim-0004"
     )
 
-    # 2. Transcript status and summary for vmo2-sim-swap-app never leak Step 479 from LegacyApp
+    # 2. Transcript status and summary for sample-app never leak Step 479 from LegacyApp
     status = get_session_transcript_status(
         None,
         since_timestamp=t_start,
@@ -1025,7 +1025,7 @@ def test_daemon_runner_pins_conv_id_settings_and_log_per_repo(
     daemon_mod: Any = importlib.import_module("daemon_runner")
 
     code_dir = tmp_path / "Code"
-    sim_repo = code_dir / "vmo2-sim-swap-app"
+    sim_repo = code_dir / "sample-app"
     other_repo = code_dir / "LegacyApp"
     (sim_repo / "prompts" / "queued").mkdir(parents=True)
     (sim_repo / "prompts" / "implemented").mkdir(parents=True)
@@ -1124,7 +1124,7 @@ def test_daemon_runner_pins_conv_id_settings_and_log_per_repo(
             recorded_cmds.append(list(cmd))
             now_ts = time.time()
             if len(recorded_cmds) == 1:
-                # Turn 1: create sim-swap conversation AND a newer foreign repo conversation!
+                # Turn 1: create sample-app conversation AND a newer foreign repo conversation!
                 _write_transcript(
                     brain_dir,
                     "conv-sim-turn1",
@@ -1195,7 +1195,7 @@ def test_daemon_runner_pins_conv_id_settings_and_log_per_repo(
 
 
 def test_baseline_allow_grants_file_access_only_inside_the_repo(tmp_path: Path) -> None:
-    """The agy baseline allowlist names no folder outside the target repo, and no `bth` command."""
+    """The agy baseline allowlist grants file access only inside the target repository."""
     import re
 
     from orchestack.agents.antigravity import build_safe_baseline_allow
@@ -1209,4 +1209,3 @@ def test_baseline_allow_grants_file_access_only_inside_the_repo(tmp_path: Path) 
     for rule in file_rules:
         path = rule[rule.index("(") + 1 : -1]
         assert path.startswith(roots), rule
-    assert not [r for r in rules if r.startswith("command(bth")]
