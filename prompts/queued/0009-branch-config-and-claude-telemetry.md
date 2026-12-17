@@ -1,4 +1,4 @@
-# 0009 — Branch & Repository Configuration, Config Validation, Cancelled-CI Handling, and Claude Telemetry Accuracy
+# 0009 — Branch & Repository Configuration, Config Validation, Cancelled-CI Handling, Configurable Session Timeout, and Claude Telemetry Accuracy
 
 ## Read first
 - `docs/PROTOCOL.md` (§1, §3, §3.1 `B1`–`B8`, §4, §5)
@@ -7,7 +7,8 @@
 - `src/orchestack/config.py`, `src/orchestack/cli.py`, `src/orchestack/bootstrap.py`,
   `src/orchestack/forge/github.py`, `src/orchestack/forge/gh_rest.py`,
   `src/orchestack/forge/gitlab.py`, `src/orchestack/daemon_state.py`,
-  `src/orchestack/telemetry/reporter.py`, `src/orchestack/agents/claude_code.py`,
+  `src/orchestack/telemetry/reporter.py`, `src/orchestack/agents/base.py`,
+  `src/orchestack/agents/claude_code.py`, `src/orchestack/agents/codex.py`,
   `src/orchestack/agents/antigravity.py`, `scripts/daemon_runner.py`
 
 ## Objective
@@ -27,6 +28,9 @@ on 2026-12-14 and are hints only; find the code by function name.
 - **D. Cancelled CI checks.** A cancelled check counts as green: Orchestack ticks the PR's "CI
   passed" box although a job never ran or hung until GitHub killed it, and it never tries to fix
   or re-run it.
+- **E. Fixed 30-minute session limit.** Claude Code and Codex sessions are killed after 30
+  minutes, whatever they are doing. No setting changes the limit, the daemon halts, and the next
+  pass cannot resume the killed session.
 
 ## Evidence
 
@@ -172,6 +176,39 @@ The code paths:
   are therefore not woken either, so Orchestack's own classification must be right on its next
   pass.
 
+### E. Fixed 30-minute session limit
+The Claude Code session implementing the target's prompt `0007-recorder-capture` was killed
+after exactly 30 minutes, and the daemon halted:
+
+```
+10:05:42 [INFO] Creating clean branch 'orchestack/0007-recorder-capture' off origin/main...
+10:35:42 [ERROR] Session (claude) exited with failure code 124 (Timeout). See .../logs/session-0007-recorder-capture.log.
+10:35:42 [ERROR] Session failed for prompt 0007-recorder-capture.md. Halting daemon for inspection.
+10:35:42 [INFO] 📊 Recorded session telemetry metrics to daemon_metrics.jsonl (steps: 0, tokens: 0, cost: $0.0000)
+```
+
+The session was not stuck. It had made 74 tool calls and was in the middle of re-running its
+end-to-end tests, which had passed 6 times in a row, when it was killed. The prompt simply needed
+more than 30 minutes; earlier prompts took 4–20 minutes. The code paths:
+
+- `_execute_backend_prompt_session()` calls `backend.run_turn(prompt=..., repo_root=...,
+  session_id=..., cli_log_path=...)` (`scripts/daemon_runner.py`, around line 2633) without a
+  timeout. Each backend's `run_turn()` therefore uses its default `timeout: int = 1800`:
+  `src/orchestack/agents/claude_code.py` (around line 643), `codex.py` (around line 619),
+  `antigravity.py` (around line 3347) and the protocol in `base.py` (around line 70).
+- `ClaudeCodeAgent.run_turn()` runs the CLI with `subprocess.run(..., timeout=timeout)`. It maps
+  `TimeoutExpired` to exit code 124, which the daemon treats as a failed session.
+- No CLI flag, `ORCHESTACK_*` environment variable or `.orchestack.toml` key sets the limit.
+- The `agy` path (`run_session_process()`) has no overall limit at all, only a 10-minute
+  per-step watchdog warning, so the backends behave differently.
+- After the timeout, the work stays uncommitted on the prompt branch. In cloud-container mode,
+  however, the next pass only resumes `_LAST_BACKEND_SESSION_ID`, a module global that is empty
+  in a new process. It therefore starts a fresh session on top of the half-finished work instead
+  of resuming the session that did it.
+- The telemetry record says 0 tokens and $0, and the killed session's stream holds no `result`
+  event. Its real usage, counted once per message in the projects transcript, was 11.9M
+  cache-read, 279k cache-write and 147k output tokens.
+
 ## Deliverables
 
 1. **One validated config schema (`src/orchestack/config.py`, `src/orchestack/cli.py`)** (A1, A3)
@@ -273,13 +310,44 @@ The code paths:
        Do not heal and do not tick the box.
    - Treat GitLab `canceled` jobs the same way, mapped onto the categories above.
 
-9. **`doctor --agent` (`src/orchestack/cli.py`)**
+9. **Configurable agent session timeout (`src/orchestack/config.py`, `src/orchestack/cli.py`, `scripts/daemon_runner.py`, `src/orchestack/agents/*.py`)** (E)
+   - Add the setting `session_timeout_minutes` to `RepoConfig`. Read it from:
+     - `.orchestack.toml` `[agent] session_timeout_minutes = 120`;
+     - the CLI flag `--session-timeout MINUTES` on `orchestack run`, also accepted by `status`
+       and `doctor`;
+     - the environment variable `ORCHESTACK_SESSION_TIMEOUT`.
+   - Precedence is the usual CLI > env > `.orchestack.toml` > default. The default is
+     120 minutes. `0` means no limit. Anything that is not a whole number of 0 or more is
+     rejected at startup, with a message naming the source of the bad value.
+   - Pass the limit to every agent turn: the initial implementation, resumes, CI-heal sessions
+     and review-feedback sessions. That means passing it to `run_turn()` for `claude` and
+     `codex`, and enforcing it in `run_session_process()` for `agy`, so all three backends
+     behave the same. Remove the hard-coded `1800` defaults, or make them unreachable from the
+     daemon.
+   - The `run` startup banner and `status` print the effective limit and its source, alongside
+     the other settings in deliverable 2.
+   - When a session hits the limit:
+     - log one clear error naming the limit, how long the session ran and how to raise it (the
+       flag, the toml key and the env var);
+     - keep the prompt branch and its working tree exactly as they are;
+     - record the session id in `.daemon/session_state.json` (deliverable 6), marked as timed
+       out;
+     - record its telemetry from the partial transcript, counted once per message (deliverable
+       7), not as zeros;
+     - exit non-zero.
+   - The next pass resumes that recorded session with its work in place, including in
+     cloud-container `--once` mode. A session id that Orchestack itself recorded in session
+     state is its own, so the D17 rule against resuming the hosting agent's sessions does not
+     apply. Only if the recorded session cannot be resumed does it start a fresh session, and it
+     must say so in the log.
+
+10. **`doctor --agent` (`src/orchestack/cli.py`)**
    - `orchestack doctor` currently rejects `--agent` ("No such option: --agent"), although it
      checks the agent CLI. Accept `--agent` (and honour `[agent] backend`) so `doctor` checks the
      CLI that `run --agent X` will use. Also accept `--base-branch`, so `doctor` can check the
      resolution in deliverable 2.
 
-10. **Tests (new files with the SPDX header from `docs/LICENSE-HEADER.md`)**
+11. **Tests (new files with the SPDX header from `docs/LICENSE-HEADER.md`)**
    - Config:
      - the A1 toml produces one warning per unread key, naming its correct location, and
        `doctor` fails on it;
@@ -319,13 +387,28 @@ The code paths:
        log;
      - a cancelled run superseded by a newer run on the same head SHA is ignored;
      - all-`pass` checks are still green.
+   - Session timeout:
+     - precedence: `--session-timeout 45` beats `ORCHESTACK_SESSION_TIMEOUT=60`, which beats
+       `[agent] session_timeout_minutes = 90`, which beats the 120-minute default;
+     - `0` disables the limit, and negative or non-integer values are rejected naming their
+       source;
+     - the effective limit, in seconds, reaches `run_turn()` for `claude` and `codex`, and
+       `run_session_process()` for `agy`, on initial, resume, CI-heal and review turns (mocked
+       subprocess);
+     - a mocked `TimeoutExpired` keeps the branch and working tree, records the timed-out
+       session id and non-zero telemetry, and the next pass in cloud-container `--once` mode
+       resumes that session id;
+     - the banner and `status` show the limit and its source.
    - Use small synthetic fixtures. Do not commit real transcripts.
 
-11. **Docs**
+12. **Docs**
     - Add `D19` (config schema validation, configurable paths, safe base-branch resolution,
-      scoped PR handling), `D20` (per-backend session recording and Claude usage deduplication)
-      and `D21` (CI conclusion classification: cancelled, runner-starved and timed-out jobs) to
-      `docs/PLAN.md`. Update §9 (telemetry) and §13 (mark `0009` Implemented).
+      scoped PR handling), `D20` (per-backend session recording and Claude usage
+      deduplication), `D21` (CI conclusion classification: cancelled, runner-starved and
+      timed-out jobs) and `D22` (configurable agent session timeout and resuming a timed-out
+      session) to `docs/PLAN.md`. Update §9 (telemetry) and §13 (mark `0009` Implemented).
+    - Add `--session-timeout` and `[agent] session_timeout_minutes` to the README's CLI flag
+      list and configuration section.
     - Update the README's configuration section with:
       - the readable tables and keys;
       - that unknown tables and keys are reported;
@@ -357,6 +440,11 @@ The code paths:
       ticked.
 - [ ] A runner-starved job is re-run once and then reported as blocked.
 - [ ] A job cancelled at the execution-time limit starts a CI-heal session with its log.
+- [ ] `orchestack run --session-timeout 90` and `[agent] session_timeout_minutes = 90` each
+      give every agent turn a 90-minute limit on all three backends. Without either, the limit
+      is 120 minutes, and `0` removes it.
+- [ ] A session that hits the limit leaves its work in place, its telemetry is recorded rather
+      than zeroed, and the next pass, including in cloud-container `--once` mode, resumes it.
 - [ ] All existing tests in `scripts/tests/test_daemon_runner.py` pass unmodified (`B8`).
 - [ ] `make fmt && make check` passes with zero errors.
 - [ ] `docs/learnings/0009-branch-config-and-claude-telemetry-learnings.md` is written, and
