@@ -3344,7 +3344,7 @@ class AntigravityAgent(AgentBackend):
         prompt: str,
         repo_root: Path,
         session_id: str | None = None,
-        timeout: int = 1800,
+        timeout: int | None = None,
         cli_log_path: Path | None = None,
     ) -> AgentSessionResult:
         """Execute a single headless Antigravity turn and return normalized `AgentSessionResult`."""
@@ -3358,6 +3358,7 @@ class AntigravityAgent(AgentBackend):
             log_path.parent.mkdir(parents=True, exist_ok=True)
             cmd[1:1] = ["--log-file", str(log_path)]
 
+        timed_out = False
         try:
             proc = subprocess.run(
                 cmd,
@@ -3374,6 +3375,7 @@ class AntigravityAgent(AgentBackend):
             stderr_str = proc.stderr or ""
             full_output = stdout_str + ("\n" + stderr_str if stderr_str else "")
         except subprocess.TimeoutExpired as exc:
+            timed_out = True
             exit_code = 124
             out = (
                 exc.stdout.decode("utf-8", errors="replace")
@@ -3425,6 +3427,8 @@ class AntigravityAgent(AgentBackend):
             last_response=last_response,
             cli_log_offset=cli_log_offset,
             turn_start_time=turn_start_time,
+            timed_out=timed_out,
+            elapsed_seconds=max(0.0, time.time() - turn_start_time),
         )
 
     def get_latest_session_id(

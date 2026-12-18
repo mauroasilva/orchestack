@@ -31,6 +31,7 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -131,9 +132,14 @@ from orchestack.bootstrap import (  # noqa: E402
     is_phase_0000_complete,
     is_phase_0000_interview_pending,
     is_phase_0000_prompt,
+    phase_0000_config_problems,
     scaffold_phase_0000_prompt,
 )
-from orchestack.config import RepoConfig, load_repo_config  # noqa: E402
+from orchestack.config import (  # noqa: E402
+    DEFAULT_SESSION_TIMEOUT_MINUTES,
+    RepoConfig,
+    load_repo_config,
+)
 from orchestack.daemon_state import (  # noqa: E402
     COLD_REPREFILL_CONTEXT_TOKENS,
     HEAL_EFFORT,
@@ -142,16 +148,28 @@ from orchestack.daemon_state import (  # noqa: E402
     ConversationKind,
     EndedReason,
     build_phase_metrics_record,
+    clear_timed_out_session,
     decide_conversation_routing,
     ensure_repo_migrated,
+    get_timed_out_session,
     has_unsynced_stats_against_branch,
     load_daemon_session_state,
     mark_all_stats_synced,
     mark_conversation_ended_reason,
+    mark_session_timed_out,
+    record_backend_conversation,
     resolve_heal_effort,
     save_daemon_session_state,
     sync_conversation_from_transcript,
     upsert_phase_daemon_metrics,
+)
+from orchestack.forge.ci_checks import (  # noqa: E402
+    CancelledChecksAnalysis,
+    CancelledJob,
+    check_bucket,
+    format_bucket_counts,
+    is_ci_green,
+    summarize_check_buckets,
 )
 from orchestack.forge.detect import parse_git_remote  # noqa: E402
 from orchestack.forge.github import (  # noqa: E402
@@ -212,6 +230,9 @@ from orchestack.recovery import (  # noqa: E402
     run_preflight_origin_sync,
 )
 from orchestack.telemetry.reporter import (  # noqa: E402
+    SessionTelemetry,
+    extract_claude_session_telemetry,
+    extract_codex_session_telemetry,
     update_implementation_stats,
 )
 
@@ -230,6 +251,7 @@ DAEMON_DIR = REPO_ROOT / ".daemon"
 LOCK_FILE = DAEMON_DIR / "daemon.lock"
 REVIEW_STATE_FILE = DAEMON_DIR / "review_state.json"
 SESSION_STATE_FILE = DAEMON_DIR / "session_state.json"
+_DEFAULT_SESSION_STATE_FILE = SESSION_STATE_FILE
 PHASE_0000_QUESTIONS_FILE = DAEMON_DIR / "phase0000_questions.md"
 LOGS_DIR = REPO_ROOT / "logs"
 PR_REVIEWS_FILE = LOGS_DIR / "pr_reviews.json"
@@ -243,6 +265,10 @@ REQUIRE_PR_DESCRIPTION = False
 ACTIVE_CONFIG: RepoConfig | None = None
 _LAST_BACKEND_RESPONSE: str | None = None
 _LAST_BACKEND_SESSION_ID: str | None = None
+# Set when the last agent session was stopped at the session time limit (D22).
+_LAST_SESSION_TIMED_OUT = False
+# `(elapsed_seconds, limit_seconds)` when the last `run_session_process` hit the limit.
+_LAST_TURN_TIMEOUT: tuple[float, int] | None = None
 DAEMON_TAG = DEFAULT_DAEMON_TAG  # "🤖 **[Orchestack Daemon]**"
 DEFAULT_MAX_AUTO_HEAL_ATTEMPTS = 3
 # Kept as the documented Antigravity model slug; it is NOT applied as a default.
@@ -270,6 +296,8 @@ BENIGN_IGNORED_PATTERNS = (
 _LAST_RECONCILE_OPENED_PR = False
 # Set by `wait_for_pr_merge(single_pass=True)`: an open PR still awaits review or merge.
 _OPEN_PRS_REMAIN = False
+# Open PR numbers already logged as not managed by Orchestack (D19).
+_LOGGED_FOREIGN_PRS: set[int] = set()
 _ORIG_BUILTIN_INPUT = builtins.input
 
 CLI_DIR = Path.home() / ".gemini" / "antigravity-cli"
@@ -387,6 +415,29 @@ def configure_runtime(config: RepoConfig) -> RepoConfig:
     )
 
     return config
+
+
+def _configured_rel_path(attr: str, current: Path, default: str) -> str:
+    """Return the configured repo-relative path for `attr` (`D19`), else `default`.
+
+    The configured value is used only while the module global still points at it: tests,
+    and older callers, patch the globals directly.
+    """
+    if ACTIVE_CONFIG is not None and current == getattr(ACTIVE_CONFIG, attr):
+        return str(getattr(ACTIVE_CONFIG.paths, attr))
+    return default
+
+
+def _queued_rel() -> str:
+    return _configured_rel_path("queued_dir", QUEUED_DIR, "prompts/queued")
+
+
+def _implemented_rel() -> str:
+    return _configured_rel_path("implemented_dir", IMPLEMENTED_DIR, "prompts/implemented")
+
+
+def _learnings_rel() -> str:
+    return _configured_rel_path("learnings_dir", LEARNINGS_DIR, "docs/learnings")
 
 
 def _is_legacy_unconfigured_pytest() -> bool:
@@ -608,11 +659,18 @@ def _effective_settings_file() -> Path:
 
 
 def _effective_session_state_file() -> Path:
+    """The session state file of `REPO_ROOT`.
+
+    When `REPO_ROOT` was rebound without the state file (older callers and tests patch only
+    the root), the state follows the root rather than Orchestack's own checkout.
+    """
     if (
         ACTIVE_CONFIG is not None
         and ACTIVE_CONFIG.session_state_file == SESSION_STATE_FILE
         and ACTIVE_CONFIG.repo_root != REPO_ROOT
     ):
+        return REPO_ROOT / ".daemon" / "session_state.json"
+    if SESSION_STATE_FILE == _DEFAULT_SESSION_STATE_FILE and REPO_ROOT != _DEFAULT_REPO_ROOT:
         return REPO_ROOT / ".daemon" / "session_state.json"
     return SESSION_STATE_FILE
 
@@ -767,15 +825,184 @@ def get_latest_conversation_id(
     )
 
 
-def extract_session_transcript_metrics(conv_id: str | None = None) -> dict[str, Any]:
-    """Parse session transcript to extract steps, tool counts, and estimated token/cost metrics."""
+def backend_session_telemetry(
+    backend_name: str,
+    session_id: str | None,
+    *,
+    log_file: Path | None = None,
+    backend: AgentBackend | None = None,
+) -> SessionTelemetry | None:
+    """Transcript telemetry of a claude/codex session (`D20`).
+
+    Claude: the daemon's stream-json log `logs/session-<stem>.log` first, then
+    `~/.claude/projects/<slug>/<session_id>.jsonl`. Codex: the log, then its sessions folder.
+    """
+    if not session_id:
+        return None
+    try:
+        if backend_name == "claude":
+            projects_dir = getattr(backend, "projects_dir", None)
+            return extract_claude_session_telemetry(
+                session_id,
+                cli_log_path=log_file,
+                repo_root=REPO_ROOT,
+                projects_dir=projects_dir if isinstance(projects_dir, Path) else None,
+            )
+        if backend_name == "codex":
+            sessions_dir = getattr(backend, "sessions_dir", None)
+            return extract_codex_session_telemetry(
+                session_id,
+                cli_log_path=log_file,
+                sessions_dir=sessions_dir if isinstance(sessions_dir, Path) else None,
+            )
+    except Exception as exc:
+        logger.debug("Could not read %s telemetry for %s: %s", backend_name, session_id, exc)
+    return None
+
+
+def extract_session_transcript_metrics(
+    conv_id: str | None = None, *, log_file: Path | None = None
+) -> dict[str, Any]:
+    """Steps, tokens, cost and model of a session's transcript, for the active backend (`D20`)."""
     resolved_conv_id = conv_id or _LAST_BACKEND_SESSION_ID
+    backend_name = active_agent_backend_name()
+    if backend_name in {"claude", "codex"}:
+        tel = backend_session_telemetry(backend_name, resolved_conv_id, log_file=log_file)
+        if tel is None:
+            return {"backend": backend_name, "model": "unknown"}
+        return {
+            "backend": backend_name,
+            "model": tel.model if tel.model not in {"", backend_name} else "unknown",
+            "steps": tel.total_steps,
+            "total_steps": tel.total_steps,
+            "input_tokens": tel.input_tokens,
+            "cache_write_tokens": tel.cache_write_tokens,
+            "cache_read_tokens": tel.cache_read_tokens,
+            "output_tokens": tel.output_tokens,
+            "cost_usd": tel.estimated_cost_usd,
+            "duration_seconds": tel.duration_seconds,
+            "tool_calls_breakdown": dict(tel.tool_calls_breakdown),
+        }
     return _agy_extract_session_transcript_metrics(
         conv_id=resolved_conv_id,
         brain_dir=CLI_BRAIN_DIR,
         repo_root=REPO_ROOT if CLI_BRAIN_DIR == _DEFAULT_CLI_BRAIN_DIR else None,
         summaries_db=CLI_SUMMARIES_DB,
     )
+
+
+def record_backend_session_turn(
+    backend: AgentBackend,
+    prompt_path: Path,
+    session_id: str | None,
+    *,
+    kind: ConversationKind,
+    log_file: Path,
+    wall_duration_seconds: float,
+    model: str | None = None,
+    ended_reason: EndedReason | None = None,
+) -> None:
+    """Record a claude/codex turn of `session_id` in `sessions_by_prompt` (`D20`)."""
+    if not session_id or _is_legacy_unconfigured_pytest():
+        return
+    tel = backend_session_telemetry(backend.name, session_id, log_file=log_file, backend=backend)
+    configured_model = model or getattr(backend, "model", None)
+    try:
+        record_backend_conversation(
+            _effective_session_state_file(),
+            repo_root=REPO_ROOT,
+            prompt_slug=prompt_path.stem,
+            conversation_id=session_id,
+            backend=backend.name,
+            kind=kind,
+            ended_reason=ended_reason,
+            telemetry=tel.to_dict() if tel is not None else None,
+            wall_duration_seconds=wall_duration_seconds,
+            completed_at=time.time(),
+            model_override=configured_model if isinstance(configured_model, str) else None,
+        )
+    except Exception as exc:
+        logger.warning("Could not record %s session %s: %s", backend.name, session_id, exc)
+
+
+def active_session_timeout_seconds() -> int | None:
+    """The session time limit in seconds (`D22`); None means no limit."""
+    if ACTIVE_CONFIG is not None:
+        return ACTIVE_CONFIG.session_timeout_seconds
+    return DEFAULT_SESSION_TIMEOUT_MINUTES * 60
+
+
+def describe_session_timeout() -> str:
+    """The session limit and where it came from, for the banner and `status` (`D22`)."""
+    if ACTIVE_CONFIG is not None:
+        minutes = ACTIVE_CONFIG.session_timeout_minutes
+        source = ACTIVE_CONFIG.source_of("session_timeout_minutes")
+    else:
+        minutes, source = DEFAULT_SESSION_TIMEOUT_MINUTES, "default"
+    label = "no limit" if minutes == 0 else f"{minutes} min"
+    return f"{label} (from {source})"
+
+
+SESSION_TIMEOUT_RAISE_HINT = (
+    "To allow longer sessions, pass --session-timeout MINUTES, set [agent] "
+    "session_timeout_minutes in .orchestack.toml, or set ORCHESTACK_SESSION_TIMEOUT "
+    "(0 means no limit)."
+)
+
+
+def handle_session_timeout(
+    *,
+    backend_name: str,
+    prompt_path: Path,
+    session_id: str | None,
+    elapsed_seconds: float,
+    limit_seconds: int | None,
+) -> None:
+    """Report a session stopped at the time limit and record it for the next pass (`D22`).
+
+    The branch and working tree are left as they are, and the session id is recorded (marked
+    timed out) in `session_state.json`, so the next pass resumes it.
+    """
+    limit_text = format_interval(int(limit_seconds)) if limit_seconds else "the configured limit"
+    logger.error(
+        "⏱️  The %s session for %s was stopped at the session time limit of %s after running "
+        "%s. The branch and working tree are kept, and the next pass resumes session %s. %s",
+        backend_name,
+        prompt_path.name,
+        limit_text,
+        format_interval(int(elapsed_seconds)),
+        session_id or "(unknown)",
+        SESSION_TIMEOUT_RAISE_HINT,
+    )
+    if session_id and not _is_legacy_unconfigured_pytest():
+        mark_session_timed_out(
+            _effective_session_state_file(),
+            prompt_slug=prompt_path.stem,
+            conversation_id=session_id,
+            backend=backend_name,
+            repo_root=REPO_ROOT,
+        )
+
+
+def last_session_timed_out() -> bool:
+    """True when the most recent agent session ended at the session time limit (`D22`)."""
+    return _LAST_SESSION_TIMED_OUT
+
+
+def reset_session_timeout_flag() -> None:
+    """Clear `_LAST_SESSION_TIMED_OUT` before starting a session."""
+    global _LAST_SESSION_TIMED_OUT
+    _LAST_SESSION_TIMED_OUT = False
+
+
+def exit_if_session_timed_out() -> None:
+    """Exit non-zero after a heal or review session stopped at the time limit (`D22`)."""
+    if _LAST_SESSION_TIMED_OUT:
+        logger.error(
+            "Halting: the agent session hit the session time limit. The work is kept and the "
+            "next run resumes the session."
+        )
+        sys.exit(1)
 
 
 def refresh_implementation_stats() -> Path | None:
@@ -869,7 +1096,9 @@ def _record_phase_telemetry_metrics(
     state_file = _effective_session_state_file()
     d_state = load_daemon_session_state(state_file)
     fb_metrics = (
-        extract_session_transcript_metrics(fallback_conv_id)
+        extract_session_transcript_metrics(
+            fallback_conv_id, log_file=LOGS_DIR / f"session-{prompt_path.stem}.log"
+        )
         if not d_state.sessions_by_prompt.get(prompt_path.stem)
         else None
     )
@@ -886,6 +1115,7 @@ def _record_phase_telemetry_metrics(
         review_feedback_attempts=review_feedback_attempts,
         fallback_conv_id=fallback_conv_id,
         fallback_metrics=fb_metrics,
+        active_backend=active_agent_backend_name(),
     )
     record_daemon_metrics(phase_record, refresh_stats=refresh_stats)
     return phase_record
@@ -1751,9 +1981,17 @@ def get_next_prompt(*, bootstrap_if_needed: bool = False) -> Path | None:
                 PHASE_0000_FILENAME,
             )
             ensure_base_branch_initialized(REPO_ROOT, BASE_BRANCH, run_cmd_fn=run_cmd)
-            return scaffold_phase_0000_prompt(REPO_ROOT, state)
+            return scaffold_phase_0000_prompt(REPO_ROOT, state, **_phase_0000_scaffold_kwargs())
 
     return None
+
+
+def _phase_0000_scaffold_kwargs() -> dict[str, Any]:
+    """The base branch, branch prefix and configured paths for the Phase 0000 prompt (`D19`)."""
+    kwargs: dict[str, Any] = {"base_branch": BASE_BRANCH, "branch_prefix": BRANCH_PREFIX}
+    if ACTIVE_CONFIG is not None and ACTIVE_CONFIG.repo_root == REPO_ROOT:
+        kwargs["paths"] = ACTIVE_CONFIG.paths
+    return kwargs
 
 
 def find_prompt_path_for_branch(
@@ -1956,6 +2194,7 @@ def _make_github_forge(gh_bin: str = "gh") -> GitHubForge:
         check_network_fn=check_network_connectivity,
         wait_network_fn=wait_for_network_connectivity,
         rest_only=is_cloud_container(),
+        branch_prefix=BRANCH_PREFIX,
     )
 
 
@@ -2030,6 +2269,7 @@ def _make_gitlab_forge(glab_bin: str = "glab") -> GitLabForge:
         run_cmd_fn=run_cmd,
         check_network_fn=check_network_connectivity,
         wait_network_fn=wait_for_network_connectivity,
+        branch_prefix=BRANCH_PREFIX,
     )
 
 
@@ -2076,8 +2316,73 @@ def get_github_repo(gh_bin: str = "gh") -> str:
 
 
 def get_open_prs(gh_bin: str, non_blocking: bool = False) -> list[dict[str, Any]]:
-    """Return active open pull/merge requests for the repository."""
-    return _make_active_forge(gh_bin).list_open_prs_raw(non_blocking=non_blocking)
+    """Return the open pull/merge requests Orchestack manages (`<branch_prefix>/*`, `D19`).
+
+    Other open PRs are left alone; their numbers are logged once at INFO.
+    """
+    forge = _make_active_forge(gh_bin)
+    prs = forge.list_open_prs_raw(non_blocking=non_blocking)
+    _log_foreign_open_prs(getattr(forge, "excluded_open_prs", []))
+    return prs
+
+
+def _log_foreign_open_prs(numbers: list[int]) -> None:
+    """Log, once per PR number, the open PRs that are not Orchestack's (`D19`)."""
+    fresh = sorted({int(n) for n in numbers if n} - _LOGGED_FOREIGN_PRS)
+    if not fresh:
+        return
+    _LOGGED_FOREIGN_PRS.update(fresh)
+    logger.info(
+        "Ignoring %d open PR(s) not on '%s/' branches (not managed by Orchestack): %s",
+        len(fresh),
+        BRANCH_PREFIX,
+        ", ".join(f"#{n}" for n in fresh),
+    )
+
+
+def find_pr_base_mismatch(
+    open_prs: list[dict[str, Any]], base_branch: str | None = None
+) -> dict[str, Any] | None:
+    """Return the first Orchestack PR whose base is not the resolved base branch (`D19`).
+
+    A PR without a `baseRefName` key (an older forge payload) is not judged; an empty base
+    (the forge could not tell) counts as a mismatch.
+    """
+    base = base_branch or BASE_BRANCH
+    for pr in open_prs:
+        if "baseRefName" not in pr:
+            continue
+        if str(pr.get("baseRefName") or "") != base:
+            return pr
+    return None
+
+
+def stop_on_pr_base_mismatch(
+    open_prs: list[dict[str, Any]], base_branch: str | None = None
+) -> None:
+    """Stop the run before anything is synced or branched when a PR targets another base."""
+    base = base_branch or BASE_BRANCH
+    pr = find_pr_base_mismatch(open_prs, base)
+    if pr is None:
+        return
+    pr_base = str(pr.get("baseRefName") or "")
+    logger.error(
+        "🛑 Orchestack PR #%s (branch '%s') targets base '%s', but the resolved base branch is "
+        "'%s'. Stopping before syncing or branching. Retarget the PR to '%s', or set "
+        "[repo] base_branch in .orchestack.toml (or pass --base-branch) if '%s' is right.",
+        pr.get("number"),
+        pr.get("headRefName") or "?",
+        pr_base or "(unknown)",
+        base,
+        base,
+        pr_base or "(unknown)",
+    )
+    sys.exit(1)
+
+
+def enforce_orchestack_pr_bases(gh_bin: str) -> None:
+    """Check every open Orchestack PR against the resolved base branch (`D19`)."""
+    stop_on_pr_base_mismatch(get_open_prs(gh_bin, non_blocking=True))
 
 
 def get_branch_pr_status(gh_bin: str, branch_name: str) -> dict[str, Any] | None:
@@ -2191,7 +2496,7 @@ def is_prompt_merged_into_origin_main(slug: str, base_branch: str | None = None)
     slugs_to_check = [clean_slug] if clean_slug == slug else [clean_slug, slug]
     for s in slugs_to_check:
         res = run_cmd(
-            ["git", "cat-file", "-e", f"origin/{base}:prompts/implemented/{s}.md"],
+            ["git", "cat-file", "-e", f"origin/{base}:{_implemented_rel()}/{s}.md"],
             check=False,
         )
         if res.returncode == 0:
@@ -2202,7 +2507,7 @@ def is_prompt_merged_into_origin_main(slug: str, base_branch: str | None = None)
     if match:
         prefix = match.group(1)
         tree_res = run_cmd(
-            ["git", "ls-tree", "--name-only", f"origin/{base}:prompts/implemented/"],
+            ["git", "ls-tree", "--name-only", f"origin/{base}:{_implemented_rel()}/"],
             check=False,
         )
         if tree_res.returncode == 0 and tree_res.stdout:
@@ -2343,8 +2648,18 @@ def run_session_process(
     prompt_name: str,
     prompt_num: str,
     active_time_offset: float = 0.0,
+    timeout_seconds: int | None = None,
 ) -> tuple[int, str]:
-    """Execute agy process and stream output to terminal with live activity feedback."""
+    """Execute agy process and stream output to terminal with live activity feedback.
+
+    The process is stopped once it has run for the session time limit (`D22`):
+    `timeout_seconds`, else the configured limit. A stopped session returns exit code 124
+    and sets `_LAST_TURN_TIMEOUT`.
+    """
+    global _LAST_TURN_TIMEOUT
+    _LAST_TURN_TIMEOUT = None
+    limit = timeout_seconds if timeout_seconds is not None else active_session_timeout_seconds()
+    timed_out = False
     session_output: list[str] = []
     with log_file.open("a", encoding="utf-8") as lf:
         lf.write(f"\n--- Invocation: {' '.join(cmd)} ---\n")
@@ -2432,6 +2747,22 @@ def run_session_process(
                             break
                     break
 
+                if limit and now - proc_start_time >= limit:
+                    timed_out = True
+                    stop_msg = (
+                        f"⏱️  Session time limit of {format_interval(int(limit))} reached; "
+                        f"stopping the agy session (PID {proc.pid})."
+                    )
+                    logger.warning(stop_msg)
+                    lf.write(f"\n[TIMEOUT {time.strftime('%H:%M:%S')}] {stop_msg}\n")
+                    lf.flush()
+                    proc.terminate()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=5.0)
+                    if proc.poll() is None:
+                        proc.kill()
+                    break
+
                 # 2. Status feedback when Gemini is silent (or whenever step changes)
                 status_info = get_session_transcript_status(
                     conv_id, since_timestamp=proc_start_time
@@ -2499,6 +2830,9 @@ def run_session_process(
 
         proc.wait()
 
+    if timed_out and limit:
+        _LAST_TURN_TIMEOUT = (time.time() - proc_start_time, int(limit))
+        return 124, "".join(session_output)
     return proc.returncode, "".join(session_output)
 
 
@@ -2596,17 +2930,45 @@ def _execute_backend_prompt_session(
     continuation_prompt: str,
     resume: bool = False,
     custom_prompt: str | None = None,
+    session_kind: ConversationKind | None = None,
+    model: str | None = None,
 ) -> bool:
-    """Execute a multi-turn prompt session using a generic `AgentBackend`."""
-    global _LAST_BACKEND_RESPONSE, _LAST_BACKEND_SESSION_ID
+    """Execute a multi-turn prompt session using a generic `AgentBackend`.
 
+    Every turn runs under the session time limit (`D22`) and is recorded in
+    `sessions_by_prompt` (`D20`). A session that Orchestack recorded as timed out is resumed
+    on the next pass, also in cloud-container mode; a fresh session starts only if that
+    resume fails.
+    """
+    global _LAST_BACKEND_RESPONSE, _LAST_BACKEND_SESSION_ID, _LAST_SESSION_TIMED_OUT
+
+    _LAST_SESSION_TIMED_OUT = False
     is_first_turn = not resume
     retry_count = 0
     max_retries = 5
     turn_count = 1
     max_turns = 10
+    kind: ConversationKind = (
+        session_kind if session_kind is not None else ("review" if custom_prompt else "initial")
+    )
+    state_file = _effective_session_state_file()
+    timed_out = get_timed_out_session(state_file, prompt_path.stem)
+    resuming_timed_out: str | None = None
     session_id: str | None
-    if resume and is_cloud_container():
+    if timed_out is not None and not resume:
+        # A fresh start was asked for (`--fresh`): forget the stopped session.
+        clear_timed_out_session(state_file, prompt_path.stem)
+        session_id = None
+    elif timed_out is not None and timed_out[1] in (None, backend.name):
+        # Orchestack recorded this id itself, so the D17 rule does not apply to it.
+        session_id = resuming_timed_out = timed_out[0]
+        logger.info(
+            "Resuming %s session %s for %s, which was stopped at the session time limit.",
+            backend.name,
+            session_id,
+            prompt_path.name,
+        )
+    elif resume and is_cloud_container():
         # Only resume a session this daemon started (D17): ~/.claude/projects (or the Codex
         # sessions folder) in a cloud container can hold the transcripts of the agent session
         # hosting Orchestack, and the "latest transcript" lookup would pick that one up.
@@ -2622,7 +2984,7 @@ def _execute_backend_prompt_session(
         )
         is_first_turn = False
 
-        inv_kind = "review_feedback" if custom_prompt else "initial"
+        inv_kind = "review_feedback" if kind in ("review", "review_feedback") else kind
         started_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         with log_file.open("a", encoding="utf-8") as lf:
             lf.write(
@@ -2630,17 +2992,67 @@ def _execute_backend_prompt_session(
                 f"started={started_iso} ===\n"
             )
 
+        limit_seconds = active_session_timeout_seconds()
+        turn_started = time.time()
+        pinned_session = session_id
         result = backend.run_turn(
             prompt=current_prompt,
             repo_root=REPO_ROOT,
             session_id=session_id,
+            timeout=limit_seconds,
             cli_log_path=log_file,
         )
+        turn_elapsed = time.time() - turn_started
         if result.session_id:
             session_id = result.session_id
             _LAST_BACKEND_SESSION_ID = session_id
         if result.last_response:
             _LAST_BACKEND_RESPONSE = result.last_response
+        turn_timed_out = bool(getattr(result, "timed_out", False))
+        record_backend_session_turn(
+            backend,
+            prompt_path,
+            session_id,
+            kind=kind,
+            log_file=log_file,
+            wall_duration_seconds=turn_elapsed,
+            model=model,
+            ended_reason="timed_out" if turn_timed_out else None,
+        )
+
+        if turn_timed_out:
+            _LAST_SESSION_TIMED_OUT = True
+            handle_session_timeout(
+                backend_name=backend.name,
+                prompt_path=prompt_path,
+                session_id=session_id,
+                elapsed_seconds=float(getattr(result, "elapsed_seconds", 0.0) or turn_elapsed),
+                limit_seconds=limit_seconds,
+            )
+            return False
+
+        if resuming_timed_out is not None and pinned_session == resuming_timed_out:
+            resume_ok = result.completed_normally and result.exit_code == 0
+            clear_timed_out_session(state_file, prompt_path.stem)
+            resuming_timed_out = None
+            if (
+                not resume_ok
+                and not is_transient_session_error(
+                    (result.error_message or "") + "\n" + (result.last_response or ""),
+                    result.exit_code,
+                )[0]
+            ):
+                logger.warning(
+                    "Resuming timed-out %s session %s failed (%s). Starting a fresh session "
+                    "for %s.",
+                    backend.name,
+                    pinned_session,
+                    result.error_message or f"exit code {result.exit_code}",
+                    prompt_path.name,
+                )
+                session_id = None
+                is_first_turn = True
+                continue
 
         # 1. Check for turn-scoped permission denials (B2)
         denials = backend.detect_permission_denials(
@@ -2710,7 +3122,7 @@ def _execute_backend_prompt_session(
                     continuation_prompt = (
                         f"A transient error ({reason}) interrupted the previous turn. "
                         f"Please review the repository state and continue implementing "
-                        f"prompts/queued/{prompt_path.name} per PROTOCOL.md."
+                        f"{_queued_rel()}/{prompt_path.name} per PROTOCOL.md."
                     )
                 continue
             logger.error(
@@ -2742,8 +3154,8 @@ def _execute_backend_prompt_session(
             if REQUIRE_LEARNINGS and not learnings_file.exists() and turn_count < max_turns:
                 turn_count += 1
                 continuation_prompt = (
-                    f"The prompt file was moved to prompts/implemented/{prompt_path.name}, but "
-                    f"docs/learnings/{learnings_file.name} is missing. "
+                    f"The prompt file was moved to {_implemented_rel()}/{prompt_path.name}, but "
+                    f"{_learnings_rel()}/{learnings_file.name} is missing. "
                     "Per PROTOCOL.md §5, author this learnings file and docs/PR_DESCRIPTION.md, "
                     f"and ensure `{CHECK_CMD}` passes."
                 )
@@ -2762,7 +3174,7 @@ def _execute_backend_prompt_session(
                 turn_count += 1
                 continuation_prompt = (
                     f"Definition of Done verification failed for "
-                    f"prompts/implemented/{prompt_path.name}.\n\n"
+                    f"{_implemented_rel()}/{prompt_path.name}.\n\n"
                     f"{dod_error}\n\n"
                     f"Please diagnose and resolve this issue and ensure `{CHECK_CMD}` "
                     "passes locally."
@@ -2773,6 +3185,14 @@ def _execute_backend_prompt_session(
         if is_phase_0000_prompt(prompt_path) and is_phase_0000_interview_pending(
             REPO_ROOT, prompt_path, agent_summary=result.last_response or None
         ):
+            toml_problems = phase_0000_config_problems(REPO_ROOT)
+            if toml_problems and turn_count < max_turns:
+                # Validate the agent-written config before the Phase 0000 PR is opened (D19).
+                turn_count += 1
+                continuation_prompt = (
+                    f"{toml_problems}\nFix `.orchestack.toml`, then end your turn."
+                )
+                continue
             logger.info(
                 "Phase 0000 interview questions ready for %s (%s). "
                 "Pausing session to post PR interview questions.",
@@ -2784,11 +3204,11 @@ def _execute_backend_prompt_session(
         if turn_count < max_turns:
             turn_count += 1
             continuation_prompt = (
-                f"Please continue implementing prompts/queued/{prompt_path.name} per PROTOCOL.md. "
+                f"Please continue implementing {_queued_rel()}/{prompt_path.name} per PROTOCOL.md. "
                 "The implementation is still in progress. Follow all steps until the Definition "
                 "of Done is fully satisfied "
-                f"(move prompt to prompts/implemented/{prompt_path.name}, "
-                f"author docs/learnings/{prompt_path.stem}-learnings.md, "
+                f"(move prompt to {_implemented_rel()}/{prompt_path.name}, "
+                f"author {_learnings_rel()}/{prompt_path.stem}-learnings.md, "
                 f"author docs/PR_DESCRIPTION.md, and verify that `{CHECK_CMD}` passes locally)."
             )
             continue
@@ -2850,7 +3270,9 @@ def execute_prompt_session(
 ) -> bool:
     """Run an agent session with sandbox isolation, cache-aware routing, and approval gate."""
     global _LAST_BACKEND_SESSION_ID, _LAST_BACKEND_RESPONSE
+    global _LAST_SESSION_TIMED_OUT, _LAST_TURN_TIMEOUT
 
+    _LAST_SESSION_TIMED_OUT = False
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     log_file = LOGS_DIR / f"session-{prompt_path.stem}.log"
 
@@ -2869,7 +3291,7 @@ def execute_prompt_session(
     else:
         raw_kickoff = (
             f"{title}: Read docs/PROTOCOL.md and follow it strictly. "
-            f"Implement prompts/queued/{prompt_path.name}. "
+            f"Implement {_queued_rel()}/{prompt_path.name}. "
             "Do not start any other prompt in this session.\n\n"
             "MANDATORY PR DESCRIPTION REQUIREMENT (docs/PROTOCOL.md §8):\n"
             "Before concluding your session, author a comprehensive PR description in "
@@ -2882,7 +3304,7 @@ def execute_prompt_session(
         )
         kickoff_prompt = prepend_execution_contract(raw_kickoff, repo_root=REPO_ROOT)
         continuation_prompt = prepend_execution_contract(
-            f"Please resume implementation of prompts/queued/{prompt_path.name} per PROTOCOL.md. "
+            f"Please resume implementation of {_queued_rel()}/{prompt_path.name} per PROTOCOL.md. "
             "Inspect the current workspace and repository state and continue.",
             repo_root=REPO_ROOT,
         )
@@ -2914,6 +3336,8 @@ def execute_prompt_session(
             continuation_prompt=continuation_prompt,
             resume=resume,
             custom_prompt=custom_prompt,
+            session_kind=effective_kind,
+            model=model,
         )
 
     session_state_path = _effective_session_state_file()
@@ -2941,7 +3365,23 @@ def execute_prompt_session(
             )
 
     active_conv_id: str | None = None
-    if resume:
+    fresh_kickoff_prompt = kickoff_prompt
+    timed_out_rec = get_timed_out_session(session_state_path, prompt_path.stem)
+    resuming_timed_out: str | None = None
+    if timed_out_rec is not None and not resume:
+        # A fresh start was asked for (`--fresh`): forget the stopped session.
+        clear_timed_out_session(session_state_path, prompt_path.stem)
+    elif timed_out_rec is not None and timed_out_rec[1] in (None, "agy"):
+        # Resume the session stopped at the time limit (D22), whatever the routing says.
+        active_conv_id = resuming_timed_out = timed_out_rec[0]
+        if custom_prompt is None:
+            kickoff_prompt = continuation_prompt
+        logger.info(
+            "Resuming agy conversation %s for %s, which was stopped at the session time limit.",
+            active_conv_id,
+            prompt_path.name,
+        )
+    elif resume:
         daemon_state = load_daemon_session_state(session_state_path)
         prompt_rec = daemon_state.sessions_by_prompt.get(prompt_path.stem)
         if prompt_rec is not None and prompt_rec.conversations:
@@ -3105,6 +3545,7 @@ def execute_prompt_session(
         eff_cli_log = _effective_cli_log_file()
         cli_log_offset = eff_cli_log.stat().st_size if eff_cli_log.exists() else 0
         turn_start_time = time.time()
+        _LAST_TURN_TIMEOUT = None
         returncode, full_output = run_session_process(
             cmd,
             log_file,
@@ -3116,6 +3557,61 @@ def execute_prompt_session(
         turn_duration = turn_end_time - turn_start_time
         cumulative_active_seconds += turn_duration
         is_first_turn = False
+
+        if _LAST_TURN_TIMEOUT is not None:
+            elapsed_to, limit_to = _LAST_TURN_TIMEOUT
+            timed_out_conv = (
+                pinned_turn_conv
+                or active_conv_id
+                or get_latest_conversation_id(
+                    since_timestamp=turn_start_time,
+                    repo_root=REPO_ROOT,
+                    prompt_name=prompt_path.name,
+                )
+            )
+            if timed_out_conv:
+                _LAST_BACKEND_SESSION_ID = timed_out_conv
+                # Partial transcript telemetry: the work so far was billed (D22).
+                sync_conversation_from_transcript(
+                    session_state_path,
+                    repo_root=REPO_ROOT,
+                    prompt_slug=prompt_path.stem,
+                    conversation_id=timed_out_conv,
+                    kind=inv_kind_label,
+                    ended_reason="timed_out",
+                    brain_dir=CLI_BRAIN_DIR,
+                    summaries_db=CLI_SUMMARIES_DB,
+                    wall_duration_seconds=turn_duration,
+                    completed_at=turn_end_time,
+                    model_override=model,
+                    backend="agy",
+                )
+            _LAST_SESSION_TIMED_OUT = True
+            handle_session_timeout(
+                backend_name="agy",
+                prompt_path=prompt_path,
+                session_id=timed_out_conv,
+                elapsed_seconds=elapsed_to,
+                limit_seconds=limit_to,
+            )
+            return False
+
+        if resuming_timed_out is not None and pinned_turn_conv == resuming_timed_out:
+            clear_timed_out_session(session_state_path, prompt_path.stem)
+            resuming_timed_out = None
+            if returncode != 0 and not is_transient_session_error(full_output, returncode)[0]:
+                logger.warning(
+                    "Resuming timed-out agy conversation %s failed (exit code %d). Starting a "
+                    "fresh session for %s.",
+                    pinned_turn_conv,
+                    returncode,
+                    prompt_path.name,
+                )
+                _set_conv_ended_reason(pinned_turn_conv, "aborted")
+                active_conv_id = None
+                force_fresh_next_turn = True
+                continuation_prompt = fresh_kickoff_prompt
+                continue
 
         # Handle corrupt or missing resumed session by falling back to a fresh Repair Context Pack
         if (
@@ -3257,7 +3753,7 @@ def execute_prompt_session(
                 else:
                     continuation_prompt = (
                         f"{notice_header}Please adjust your implementation approach accordingly "
-                        f"and continue implementing prompts/queued/{prompt_path.name} "
+                        f"and continue implementing {_queued_rel()}/{prompt_path.name} "
                         "per PROTOCOL.md."
                     )
                 retry_count = 0
@@ -3309,7 +3805,7 @@ def execute_prompt_session(
                         f"A temporary network disconnection ({reason}) occurred while offline. "
                         "Network connectivity is now restored. "
                         f"Please inspect repository state and continue implementing "
-                        f"prompts/queued/{prompt_path.name} per PROTOCOL.md."
+                        f"{_queued_rel()}/{prompt_path.name} per PROTOCOL.md."
                     )
                 continue
 
@@ -3337,7 +3833,7 @@ def execute_prompt_session(
                     continuation_prompt = (
                         f"A transient error ({reason}) interrupted the previous turn. "
                         f"Please review the repository state and continue implementing "
-                        f"prompts/queued/{prompt_path.name} per PROTOCOL.md."
+                        f"{_queued_rel()}/{prompt_path.name} per PROTOCOL.md."
                     )
                 continue
             else:
@@ -3373,7 +3869,7 @@ def execute_prompt_session(
                     continuation_prompt = (
                         "A runtime error interrupted the previous turn. "
                         f"Please review repository state and continue implementing "
-                        f"prompts/queued/{prompt_path.name} per PROTOCOL.md."
+                        f"{_queued_rel()}/{prompt_path.name} per PROTOCOL.md."
                     )
                 continue
             _set_conv_ended_reason(
@@ -3404,8 +3900,8 @@ def execute_prompt_session(
                     max_turns,
                 )
                 continuation_prompt = (
-                    f"The prompt file was moved to prompts/implemented/{prompt_path.name}, but "
-                    f"docs/learnings/{learnings_file.name} is missing. "
+                    f"The prompt file was moved to {_implemented_rel()}/{prompt_path.name}, but "
+                    f"{_learnings_rel()}/{learnings_file.name} is missing. "
                     "Per PROTOCOL.md §5, author this learnings file and docs/PR_DESCRIPTION.md, "
                     f"and ensure `{CHECK_CMD}` passes."
                 )
@@ -3464,7 +3960,7 @@ def execute_prompt_session(
                 )
                 continuation_prompt = (
                     f"Definition of Done verification failed for "
-                    f"prompts/implemented/{prompt_path.name}.\n\n"
+                    f"{_implemented_rel()}/{prompt_path.name}.\n\n"
                     f"{dod_error}\n\n"
                     f"Please diagnose and resolve this issue. If '{CHECK_CMD}' timed out, look for "
                     "infinite loops, hanging network requests, test deadlocks, or long-running "
@@ -3486,6 +3982,14 @@ def execute_prompt_session(
         if is_phase_0000_prompt(prompt_path) and is_phase_0000_interview_pending(
             REPO_ROOT, prompt_path, agent_summary=extract_latest_agent_summary()
         ):
+            toml_problems = phase_0000_config_problems(REPO_ROOT)
+            if toml_problems and turn_count < max_turns:
+                # Validate the agent-written config before the Phase 0000 PR is opened (D19).
+                turn_count += 1
+                continuation_prompt = (
+                    f"{toml_problems}\nFix `.orchestack.toml`, then end your turn."
+                )
+                continue
             _set_conv_ended_reason(active_conv_id, "completed")
             logger.info(
                 "Phase 0000 interview questions ready for %s. "
@@ -3504,11 +4008,11 @@ def execute_prompt_session(
                 max_turns,
             )
             continuation_prompt = (
-                f"Please continue implementing prompts/queued/{prompt_path.name} per PROTOCOL.md. "
+                f"Please continue implementing {_queued_rel()}/{prompt_path.name} per PROTOCOL.md. "
                 "The implementation is still in progress. Follow all steps until the Definition "
                 "of Done is fully satisfied "
-                f"(move prompt to prompts/implemented/{prompt_path.name}, "
-                f"author docs/learnings/{prompt_path.stem}-learnings.md, "
+                f"(move prompt to {_implemented_rel()}/{prompt_path.name}, "
+                f"author {_learnings_rel()}/{prompt_path.stem}-learnings.md, "
                 f"author docs/PR_DESCRIPTION.md, and verify that `{CHECK_CMD}` passes locally)."
             )
             continue
@@ -3565,16 +4069,24 @@ def check_definition_of_done(
     # 1. Check prompt moved to implemented
     impl_path = impl_dir / prompt_path.name
     if not impl_path.exists():
-        msg = f"Prompt file {prompt_path.name} was not moved to prompts/implemented/."
+        msg = f"Prompt file {prompt_path.name} was not moved to {_implemented_rel()}/."
         logger.error(msg)
         return False, msg
+
+    # 1b. Phase 0000 writes `.orchestack.toml`: only the readable schema is accepted (D19).
+    if is_phase_0000_prompt(prompt_path):
+        toml_root = config.repo_root if config is not None else REPO_ROOT
+        toml_problems = phase_0000_config_problems(toml_root)
+        if toml_problems:
+            logger.error("Phase 0000 Definition of Done failed: %s", toml_problems)
+            return False, toml_problems
 
     # 2. Check learnings file (when required)
     if req_learnings:
         learnings_slug = f"{prompt_path.stem}-learnings.md"
         learnings_file = learnings_dir / learnings_slug
         if not learnings_file.exists():
-            msg = f"Learnings file docs/learnings/{learnings_slug} was not found."
+            msg = f"Learnings file {_learnings_rel()}/{learnings_slug} was not found."
             logger.error("Learnings file %s was not found in docs/learnings/.", learnings_slug)
             return False, msg
 
@@ -3695,7 +4207,7 @@ def _format_pr_from_learnings(text: str, prompt_name: str, slug: str) -> str:
         details_text = m_details.group(1).strip()
         details_part = details_text[:2500].strip()
         if len(details_text) > 2500:
-            details_part += f"\n\n*(Full details in `docs/learnings/{slug}-learnings.md`)*"
+            details_part += f"\n\n*(Full details in `{_learnings_rel()}/{slug}-learnings.md`)*"
 
     sections = [
         f"Implements prompt `{prompt_name}` per `docs/PROTOCOL.md` and `docs/PLAN.md`.\n",
@@ -3725,7 +4237,7 @@ def _format_pr_from_learnings(text: str, prompt_name: str, slug: str) -> str:
             "",
             "### Definition of Done",
             "- [x] Prompt moved to `prompts/implemented/`",
-            f"- [x] Learnings file documented at `docs/learnings/{slug}-learnings.md`",
+            f"- [x] Learnings file documented at `{_learnings_rel()}/{slug}-learnings.md`",
             "- [x] `make check` passes locally (format, lint, types, unit tests)",
             "- [ ] CI is green on the PR (checked automatically by daemon runner)",
         ]
@@ -3763,7 +4275,7 @@ def build_pr_description(
                             "\n\n---\n\n### Definition of Done\n"
                             "- [x] Prompt moved to `prompts/implemented/`\n"
                             f"- [x] Learnings file documented at "
-                            f"`docs/learnings/{slug}-learnings.md`\n"
+                            f"`{_learnings_rel()}/{slug}-learnings.md`\n"
                             f"- [x] `{CHECK_CMD}` passes locally "
                             "(format, lint, types, unit tests)\n"
                             "- [ ] CI is green on the PR "
@@ -3786,7 +4298,7 @@ def build_pr_description(
             learnings_text = learnings_file.read_text(encoding="utf-8")
     if not learnings_text:
         res = run_cmd(
-            ["git", "show", f"{branch_name}:docs/learnings/{slug}-learnings.md"],
+            ["git", "show", f"{branch_name}:{_learnings_rel()}/{slug}-learnings.md"],
             check=False,
         )
         if res.returncode == 0 and res.stdout:
@@ -4030,8 +4542,10 @@ def ensure_pr_opened(
     err_out = (create_res.stderr or "") + ("\n" + create_res.stdout if create_res.stdout else "")
     if "No commits between" in err_out or "contains no changes" in err_out.lower():
         logger.info(
-            "Branch '%s' has no commits ahead of main or is already merged into main.",
+            "Branch '%s' has no commits ahead of %s or is already merged into %s.",
             branch_name,
+            base,
+            base,
         )
         return True
     logger.error("Failed to open PR: %s", create_res.stderr)
@@ -4300,6 +4814,7 @@ def address_pr_feedback(
 
     # 3. Execute review session (cache-aware router chooses warm -r or fresh lean context pack)
     logger.info("Running review feedback session for %s...", prompt_path.name)
+    reset_session_timeout_flag()
     success = execute_prompt_session(
         agy_bin=agy_bin,
         prompt_path=prompt_path,
@@ -4313,6 +4828,7 @@ def address_pr_feedback(
     )
     if not success:
         logger.error("Session failed while addressing feedback for PR #%s.", pr_number)
+        exit_if_session_timed_out()
         return False
 
     # 4. Refresh implementation stats and inspect substantive vs Q&A-only changes
@@ -4620,8 +5136,19 @@ def build_ci_failure_prompt(
             extract_security_findings_from_trace(raw_logs, scanner_name=str(workflow))
         )
 
+    hung_jobs = run_info.get("hung_jobs") if run_info.get("cancel_kind") == "time_limit" else None
+    if isinstance(hung_jobs, list) and hung_jobs:
+        hung_names = ", ".join(
+            str(j.get("name") or "?") for j in hung_jobs if isinstance(j, Mapping)
+        )
+        headline = (
+            f"{workflow} job(s) {hung_names} on Pull/Merge Request #{pr_number} ('{pr_title}') "
+            "hung and were cancelled at the CI provider's maximum execution time!"
+        )
+    else:
+        headline = f"{workflow} checks failed on Pull/Merge Request #{pr_number} ('{pr_title}')!"
     sections = [
-        f"{workflow} checks failed on Pull/Merge Request #{pr_number} ('{pr_title}')!",
+        headline,
         f"Commit: `{head_sha}` | Run ID: {run_id} | URL: {url}\n",
     ]
     if preflight_sync is not None and preflight_sync.diverged:
@@ -4633,6 +5160,14 @@ def build_ci_failure_prompt(
         )
         if sec_block:
             sections.append(sec_block + "\n")
+    if isinstance(hung_jobs, list) and hung_jobs:
+        sections.append(
+            "### The job hung\n"
+            "The job did not fail an assertion: it ran until the time limit killed it. Find "
+            "what blocks or never ends (a test waiting forever, a deadlock, a prompt for input, "
+            "a server that is never shut down) and make the job finish well within the limit. "
+            "The tail below is the last output of the step that hung.\n"
+        )
     sections.extend(
         [
             "### Failed CI Error Tail (ANSI & Boilerplate Stripped):",
@@ -4724,6 +5259,7 @@ def address_ci_failure(
     logger.info(
         "Running CI auto-heal session for %s (effort=%s)...", prompt_path.name, effective_effort
     )
+    reset_session_timeout_flag()
     success = execute_prompt_session(
         agy_bin=agy_bin,
         prompt_path=prompt_path,
@@ -4737,6 +5273,7 @@ def address_ci_failure(
     )
     if not success:
         logger.error("Session failed while attempting to resolve CI failure on PR #%s.", pr_number)
+        exit_if_session_timed_out()
         return False
 
     if _is_legacy_unconfigured_pytest():
@@ -4961,6 +5498,186 @@ def _interruptible_sleep(seconds: float) -> bool:
     return False
 
 
+@dataclass
+class PrCiEvaluation:
+    """How Orchestack reads the checks of one PR on one pass (`D21`).
+
+    `checks` leaves out cancelled checks superseded by a newer run. A check that hit the CI
+    time limit counts as failed (it is healed); a cancel for any other reason blocks the PR
+    without a heal, and CI is never green while it stands.
+    """
+
+    checks: list[dict[str, Any]]
+    pending: list[dict[str, Any]]
+    failed: list[dict[str, Any]]
+    passed: list[dict[str, Any]]
+    hung: list[CancelledJob] = field(default_factory=list)
+    blocked: list[CancelledJob] = field(default_factory=list)
+    superseded: list[CancelledJob] = field(default_factory=list)
+    awaiting_newer_run: bool = False
+
+    @property
+    def counts(self) -> dict[str, int]:
+        return summarize_check_buckets(self.checks)
+
+    @property
+    def counts_text(self) -> str:
+        return format_bucket_counts(self.counts)
+
+    @property
+    def green(self) -> bool:
+        return not self.blocked and not self.hung and is_ci_green(self.checks)
+
+
+def classify_cancelled_ci_checks(
+    gh_bin: str, pr_number: int | str, checks: list[dict[str, Any]]
+) -> CancelledChecksAnalysis:
+    """Ask the forge why each cancelled check was cancelled; unknown reasons are `other`."""
+    cancelled = [c for c in checks if check_bucket(c) == "cancel"]
+    if not cancelled:
+        return CancelledChecksAnalysis()
+    forge = _make_active_forge(gh_bin)
+    analyze = getattr(forge, "analyze_cancelled_checks", None)
+    if callable(analyze):
+        try:
+            result = analyze(pr_number, checks)
+            if isinstance(result, CancelledChecksAnalysis):
+                return result
+        except Exception as exc:
+            logger.warning("Could not classify cancelled CI checks on PR #%s: %s", pr_number, exc)
+    return CancelledChecksAnalysis(
+        jobs=[
+            CancelledJob(
+                name=str(c.get("name") or "unknown"), kind="other", url=str(c.get("link") or "")
+            )
+            for c in cancelled
+        ]
+    )
+
+
+def evaluate_pr_ci(
+    gh_bin: str, pr_number: int | str, checks: list[dict[str, Any]]
+) -> PrCiEvaluation:
+    """Sort PR checks into pending, failed, passed and cancelled-by-kind (`D21`).
+
+    Cancelled checks are classified only once nothing is pending: a re-run or a newer run
+    may still be on its way.
+    """
+    pending = [c for c in checks if check_bucket(c) == "pending"]
+    cancelled = [c for c in checks if check_bucket(c) == "cancel"]
+    analysis = CancelledChecksAnalysis()
+    if cancelled and not pending:
+        analysis = classify_cancelled_ci_checks(gh_bin, pr_number, checks)
+
+    superseded = analysis.of_kind("superseded")
+    superseded_names = {j.name for j in superseded}
+    hung = analysis.of_kind("time_limit")
+    hung_names = {j.name for j in hung}
+
+    def _name(check: Mapping[str, Any]) -> str:
+        return str(check.get("name") or "unknown")
+
+    effective = [
+        c for c in checks if not (check_bucket(c) == "cancel" and _name(c) in superseded_names)
+    ]
+    failed = [
+        c
+        for c in effective
+        if check_bucket(c) == "fail" or (check_bucket(c) == "cancel" and _name(c) in hung_names)
+    ]
+    return PrCiEvaluation(
+        checks=effective,
+        pending=[c for c in effective if check_bucket(c) == "pending"],
+        failed=failed,
+        passed=[c for c in effective if check_bucket(c) == "pass"],
+        hung=hung,
+        blocked=analysis.of_kind("runner_not_acquired") + analysis.of_kind("other"),
+        superseded=superseded,
+        awaiting_newer_run=bool(checks) and not effective,
+    )
+
+
+def _group_jobs_by_run(jobs: list[CancelledJob]) -> dict[str, list[CancelledJob]]:
+    grouped: dict[str, list[CancelledJob]] = {}
+    for job in jobs:
+        grouped.setdefault(job.run_id or job.name, []).append(job)
+    return grouped
+
+
+def handle_blocked_ci_cancellations(
+    gh_bin: str, pr_number: int | str, blocked: list[CancelledJob]
+) -> None:
+    """Re-run runner-starved jobs once per run, then report; report other cancels once (`D21`).
+
+    Every action is keyed in the PR's tracking state, so a later pass (or cloud `--once`
+    run) never repeats it. Nothing here starts a heal session or ticks the CI box.
+    """
+    if not blocked:
+        return
+    processed = load_processed_comment_ids(pr_number)
+    forge = _make_active_forge(gh_bin)
+    runner_jobs = [j for j in blocked if j.kind == "runner_not_acquired"]
+    other_jobs = [j for j in blocked if j.kind != "runner_not_acquired"]
+
+    for run_key, jobs in _group_jobs_by_run(runner_jobs).items():
+        names = ", ".join(sorted({j.name for j in jobs}))
+        rerun_key = f"ci-rerun-{run_key}"
+        blocked_key = f"ci-runner-blocked-{run_key}"
+        if rerun_key not in processed:
+            rerun = getattr(forge, "rerun_cancelled_ci", None)
+            accepted = bool(rerun(jobs)) if callable(rerun) else False
+            save_processed_comment_ids(pr_number, [rerun_key])
+            logger.warning(
+                "PR #%s: CI job(s) %s (run %s) were cancelled before any runner picked them up. %s",
+                pr_number,
+                names,
+                run_key,
+                "Re-running them once." if accepted else "The re-run request was refused.",
+            )
+            continue
+        if blocked_key in processed:
+            continue
+        body = (
+            f"{DAEMON_TAG} ⏸️ **CI blocked on runner capacity**\n\n"
+            f"CI job(s) {names} (run {run_key}) were cancelled again before any runner picked "
+            "them up, after one automatic re-run. Orchestack will not re-run them again or "
+            "change the code for this: no runner was available. Re-run the jobs once runners "
+            "are free (or check the runner labels and quota). The Definition of Done CI box "
+            "stays unticked until CI passes."
+        )
+        forge.post_pr_comment(int(pr_number), with_handled_marker(body, [blocked_key]))
+        save_processed_comment_ids(pr_number, [blocked_key])
+        logger.error(
+            "PR #%s: CI blocked on runner capacity (job(s) %s, run %s cancelled again after a "
+            "re-run). Posted a PR comment; no heal session.",
+            pr_number,
+            names,
+            run_key,
+        )
+
+    for run_key, jobs in _group_jobs_by_run(other_jobs).items():
+        names = ", ".join(sorted({j.name for j in jobs}))
+        report_key = f"ci-cancelled-reported-{run_key}"
+        if report_key in processed:
+            continue
+        body = (
+            f"{DAEMON_TAG} ⚠️ **CI cancelled**\n\n"
+            f"CI job(s) {names} (run {run_key}) were cancelled, and Orchestack could not tell "
+            "why (no runner shortage, no time limit, no newer run). It will not start a fix "
+            "session for a cancellation. Re-run the jobs or look into what cancelled them. The "
+            "Definition of Done CI box stays unticked until CI passes."
+        )
+        forge.post_pr_comment(int(pr_number), with_handled_marker(body, [report_key]))
+        save_processed_comment_ids(pr_number, [report_key])
+        logger.error(
+            "PR #%s: CI job(s) %s (run %s) were cancelled for an unknown reason. Posted a PR "
+            "comment; no heal session.",
+            pr_number,
+            names,
+            run_key,
+        )
+
+
 def wait_for_pr_merge(
     gh_bin: str,
     poll_interval: int,
@@ -5005,6 +5722,7 @@ def wait_for_pr_merge(
                 _OPEN_PRS_REMAIN = False
                 logger.info("No open pull requests pending. Ready for the next prompt.")
                 return time.time() - start_wait_time
+            stop_on_pr_base_mismatch(open_prs)
 
             pr = open_prs[0]
             pr_number = pr.get("number")
@@ -5135,9 +5853,10 @@ def wait_for_pr_merge(
 
             checks = get_pr_checks(gh_bin, pr_number)
             if checks:
-                pending = [c for c in checks if c.get("bucket") == "pending"]
-                failed = [c for c in checks if c.get("bucket") == "fail"]
-                passed = [c for c in checks if c.get("bucket") == "pass"]
+                ci_eval = evaluate_pr_ci(gh_bin, pr_number, checks)
+                pending = ci_eval.pending
+                failed = ci_eval.failed
+                handle_blocked_ci_cancellations(gh_bin, pr_number, ci_eval.blocked)
 
                 ci_billing_local_green = False
                 failed_run: dict[str, Any] | None = None
@@ -5174,11 +5893,16 @@ def wait_for_pr_merge(
                                 )
                                 failed_run["failed_logs"] = local_error
 
-                current_ci_state = (
-                    "passed"
-                    if ci_billing_local_green
-                    else ("failed" if failed else ("pending" if pending else "passed"))
-                )
+                if ci_billing_local_green:
+                    current_ci_state = "passed"
+                elif failed:
+                    current_ci_state = "failed"
+                elif pending or ci_eval.awaiting_newer_run:
+                    current_ci_state = "pending"
+                elif ci_eval.green:
+                    current_ci_state = "passed"
+                else:
+                    current_ci_state = "blocked"
                 # Reset backoff if CI just transitioned state (e.g. pending -> passed)
                 if last_ci_state is not None and last_ci_state != current_ci_state:
                     current_wait = poll_interval
@@ -5190,10 +5914,11 @@ def wait_for_pr_merge(
                 if failed and not ci_billing_local_green:
                     failed_names = ", ".join(c.get("name", "unknown") for c in failed)
                     logger.error(
-                        "❌ PR #%s CI checks FAILED (%s)! "
+                        "❌ PR #%s CI checks FAILED (%s; %s)! "
                         "Definition of Done requires green CI before merge. (re-checking in %s%s)",
                         pr_number,
                         failed_names,
+                        ci_eval.counts_text,
                         wait_str,
                         enter_hint,
                     )
@@ -5261,13 +5986,26 @@ def wait_for_pr_merge(
                                         branch_name,
                                     )
                                     save_processed_comment_ids(pr_number, [run_id_key])
-                elif pending:
+                elif pending or ci_eval.awaiting_newer_run:
                     logger.info(
-                        "⏳ PR #%s CI checks in progress (%d pending, %d passed)... "
+                        "⏳ PR #%s CI checks in progress (%s)... "
                         "Waiting for green CI (re-checking in %s%s)",
                         pr_number,
-                        len(pending),
-                        len(passed),
+                        ci_eval.counts_text
+                        if pending
+                        else "cancelled runs were superseded; waiting for the newer run",
+                        wait_str,
+                        enter_hint,
+                    )
+                elif ci_eval.blocked:
+                    blocked_names = ", ".join(sorted({j.name for j in ci_eval.blocked}))
+                    logger.warning(
+                        "⏸️  PR #%s CI is not green: cancelled check(s) %s (%s). "
+                        "Not ticking the CI box and not starting a heal session "
+                        "(re-checking in %s%s)",
+                        pr_number,
+                        blocked_names,
+                        ci_eval.counts_text,
                         wait_str,
                         enter_hint,
                     )
@@ -5277,6 +6015,15 @@ def wait_for_pr_merge(
                         "Waiting for user replies to interview questions... (re-checking in %s%s)",
                         pr_number,
                         pr_title,
+                        wait_str,
+                        enter_hint,
+                    )
+                elif not (ci_billing_local_green or ci_eval.green):
+                    logger.warning(
+                        "⏸️  PR #%s CI is not green: no check passed (%s). Not ticking the CI "
+                        "box (re-checking in %s%s)",
+                        pr_number,
+                        ci_eval.counts_text,
                         wait_str,
                         enter_hint,
                     )
@@ -5303,11 +6050,11 @@ def wait_for_pr_merge(
                         )
                     else:
                         logger.info(
-                            "✅ PR #%s ('%s') CI is GREEN (%d checks passed). "
+                            "✅ PR #%s ('%s') CI is GREEN (%s). "
                             "Waiting for owner to merge... (re-checking in %s%s)",
                             pr_number,
                             pr_title,
-                            len(passed),
+                            ci_eval.counts_text,
                             wait_str,
                             enter_hint,
                         )
@@ -5581,6 +6328,26 @@ def reconcile_startup_branch(
                 _LAST_RECONCILE_OPENED_PR = True
                 return (current_branch, None, None)
             else:
+                timed_out_rec = (
+                    None
+                    if _is_legacy_unconfigured_pytest()
+                    else get_timed_out_session(_effective_session_state_file(), candidate.stem)
+                )
+                if timed_out_rec is not None:
+                    logger.info(
+                        "Active branch '%s' has in-progress work for %s from a session stopped "
+                        "at the session time limit (%s). Resuming that session...",
+                        current_branch,
+                        candidate.name,
+                        timed_out_rec[0],
+                    )
+                    feedback = (
+                        f"Your previous session on {candidate.name} was stopped at the session "
+                        "time limit before it finished. Inspect the current repository state, "
+                        f"then continue implementing {_queued_rel()}/{candidate.name} per "
+                        "PROTOCOL.md until the Definition of Done is met."
+                    )
+                    return (current_branch, candidate, feedback)
                 logger.warning(
                     "Active branch '%s' has in-progress work for %s that did not satisfy "
                     "Definition of Done: %s. Resuming implementation session to address failure...",
@@ -5599,6 +6366,24 @@ def reconcile_startup_branch(
                 return (current_branch, candidate, feedback)
 
     return (current_branch, None, None)
+
+
+def startup_setting_lines() -> list[tuple[str, str]]:
+    """Banner lines for the base branch, branch prefix, check command and session limit.
+
+    Each value names where it came from (`D19`, `D22`).
+    """
+
+    def _with_source(setting: str, value: str) -> str:
+        source = ACTIVE_CONFIG.source_of(setting) if ACTIVE_CONFIG is not None else "default"
+        return f"{value or '(empty)'} (from {source})"
+
+    return [
+        ("Base branch", _with_source("base_branch", BASE_BRANCH)),
+        ("Branch prefix", _with_source("branch_prefix", BRANCH_PREFIX)),
+        ("Check command", _with_source("check_cmd", CHECK_CMD)),
+        ("Session timeout", describe_session_timeout()),
+    ]
 
 
 def main() -> None:
@@ -5682,6 +6467,17 @@ def main() -> None:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Automatically trust repository collaborators/members for PR review feedback",
+    )
+    parser.add_argument(
+        "--session-timeout",
+        dest="session_timeout",
+        metavar="MINUTES",
+        type=str,
+        default=None,
+        help=(
+            "Stop an agent session after this many minutes; 0 means no limit (default: 120, "
+            "or ORCHESTACK_SESSION_TIMEOUT / [agent] session_timeout_minutes)"
+        ),
     )
     parser.add_argument(
         "--poll-interval",
@@ -5785,6 +6581,7 @@ def main() -> None:
             args.auto_whitelist is not None,
             args.cloud_container is not None,
             args.unsandboxed is not None,
+            args.session_timeout is not None,
             any(k.startswith("ORCHESTACK_") for k in os.environ),
             not os.environ.get("PYTEST_CURRENT_TEST"),
         )
@@ -5803,6 +6600,7 @@ def main() -> None:
                 auto_whitelist_collaborators=args.auto_whitelist,
                 cloud_container=args.cloud_container,
                 unsandboxed=args.unsandboxed,
+                session_timeout_minutes=args.session_timeout,
             )
         except (ValueError, OSError) as exc:
             sys.stderr.write(f"Error: {exc}\n")
@@ -5852,16 +6650,31 @@ def main() -> None:
         logger.info("Agent sandbox     : on")
     logger.info("Model             : %s", args.model or "(CLI default)")
     logger.info("Reasoning Effort  : %s", effort_val or "(none)")
+    for label, value in startup_setting_lines():
+        logger.info("%-18s: %s", label, value)
+    for issue in ACTIVE_CONFIG.config_issues if ACTIVE_CONFIG is not None else []:
+        logger.warning("⚠️  %s", issue)
     logger.info(
         "PR poll interval  : %ds initial (exponential backoff up to %s)",
         args.poll_interval,
         format_interval(args.max_poll_interval),
     )
 
+    ambiguity = ACTIVE_CONFIG.base_branch_ambiguity if ACTIVE_CONFIG is not None else None
+    if ambiguity is not None:
+        if not args.dry_run:
+            logger.error("🛑 %s", ambiguity.message())
+            sys.exit(1)
+        logger.warning("[DRY-RUN] %s", ambiguity.message())
+
     while True:
         active_branch_candidate: Path | None = None
         active_branch_feedback: str | None = None
         if not args.dry_run:
+            if not _is_legacy_unconfigured_pytest():
+                # An Orchestack PR on another base stops the run before anything is synced or
+                # branched (D19), in every mode including cloud `--once`.
+                enforce_orchestack_pr_bases(gh_bin)
             current_branch, active_branch_candidate, active_branch_feedback = (
                 reconcile_startup_branch(gh_bin)
             )
@@ -5895,13 +6708,17 @@ def main() -> None:
                     update_main()
                 except Exception as e:
                     logger.warning(
-                        "Syncing main failed (%s). Retrying in %ds...", e, args.poll_interval
+                        "Syncing '%s' failed (%s). Retrying in %ds...",
+                        BASE_BRANCH,
+                        e,
+                        args.poll_interval,
                     )
                     time.sleep(args.poll_interval)
                     continue
         else:
             logger.info("[DRY-RUN] Checking open PRs (non-blocking)...")
             open_prs = get_open_prs(gh_bin, non_blocking=True)
+            stop_on_pr_base_mismatch(open_prs)
             if open_prs:
                 pr = open_prs[0]
                 pr_num = pr.get("number")
@@ -5971,7 +6788,9 @@ def main() -> None:
                             ensure_base_branch_initialized(
                                 REPO_ROOT, BASE_BRANCH, run_cmd_fn=run_cmd
                             )
-                            next_prompt = scaffold_phase_0000_prompt(REPO_ROOT, bootstrap_state)
+                            next_prompt = scaffold_phase_0000_prompt(
+                                REPO_ROOT, bootstrap_state, **_phase_0000_scaffold_kwargs()
+                            )
                     else:
                         if not args.dry_run and not _is_legacy_unconfigured_pytest():
                             state_file = _effective_session_state_file()
@@ -6043,6 +6862,7 @@ def main() -> None:
         # Step 5: Run headless agent session with sandbox & interactive gate
         assert agy_bin is not None
         session_start_time = time.time()
+        reset_session_timeout_flag()
         success = execute_prompt_session(
             agy_bin,
             next_prompt,
@@ -6054,12 +6874,21 @@ def main() -> None:
         session_duration = time.time() - session_start_time
         args.resume = False
         if not success:
-            logger.error(
-                "Session failed for prompt %s. Halting daemon for inspection.", next_prompt.name
-            )
+            timed_out_run = last_session_timed_out()
+            if timed_out_run:
+                logger.error(
+                    "Session for prompt %s stopped at the session time limit. The work is kept; "
+                    "the next run resumes the session.",
+                    next_prompt.name,
+                )
+            else:
+                logger.error(
+                    "Session failed for prompt %s. Halting daemon for inspection.",
+                    next_prompt.name,
+                )
             send_notification(
                 "Daemon Halted",
-                f"Session failed for {next_prompt.name}",
+                f"Session {'timed out' if timed_out_run else 'failed'} for {next_prompt.name}",
                 sound="Basso",
                 subtitle="Manual inspection required",
             )
@@ -6071,7 +6900,7 @@ def main() -> None:
                 next_prompt,
                 branch_name=branch_name,
                 pr_number=None,
-                status="session_failed",
+                status="session_timed_out" if timed_out_run else "session_failed",
                 wall_duration_seconds=round(session_duration, 1),
                 ci_wait_seconds=0.0,
                 ci_heal_attempts=0,

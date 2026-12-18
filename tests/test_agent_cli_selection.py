@@ -156,6 +156,7 @@ def _patch_main_startup(
 
     monkeypatch.setattr(daemon_runner, "get_gh_bin", lambda: "gh")
     monkeypatch.setattr(daemon_runner, "initialize_baseline_permissions", lambda: None)
+    monkeypatch.setattr(daemon_runner, "get_open_prs", lambda *_a, **_kw: [])
     monkeypatch.setattr(daemon_runner, "reconcile_startup_branch", lambda _gh: ("main", None, None))
     monkeypatch.setattr(daemon_runner, "wait_for_pr_merge", lambda *_a, **_kw: 0.0)
     monkeypatch.setattr(daemon_runner, "update_main", lambda *_a, **_kw: None)

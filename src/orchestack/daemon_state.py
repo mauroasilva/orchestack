@@ -53,6 +53,7 @@ EndedReason = Literal[
     "ci_failed",
     "context_limit",
     "aborted",
+    "timed_out",
 ]
 RouteReason = Literal[
     "no_prior_conversation",
@@ -74,6 +75,7 @@ _VALID_ENDED_REASONS: frozenset[str] = frozenset(
         "ci_failed",
         "context_limit",
         "aborted",
+        "timed_out",
     }
 )
 _HEAL_CONVERSATION_KINDS: frozenset[str] = frozenset(
@@ -95,6 +97,33 @@ def _coerce_kind(raw: Any, default: ConversationKind = "initial") -> Conversatio
     s = str(raw or "").strip().lower()
     if s in _VALID_KINDS:
         return cast(ConversationKind, s)
+    return default
+
+
+def _clean_optional_str(raw: Any) -> str | None:
+    return raw.strip() if isinstance(raw, str) and raw.strip() else None
+
+
+_PLACEHOLDER_MODELS: frozenset[str] = frozenset({"<synthetic>"})
+
+
+def clean_model_labels(raw: str | None) -> list[str]:
+    """Split a comma-joined model label and drop placeholders (`D20`).
+
+    `<synthetic>` (Claude's label for locally generated messages) is always dropped; the bare
+    `gemini` placeholder is dropped when a real model name is also present.
+    """
+    parts = [p.strip() for p in str(raw or "").split(",") if p.strip()]
+    parts = [p for p in parts if p not in _PLACEHOLDER_MODELS]
+    if any(p != "gemini" for p in parts):
+        parts = [p for p in parts if p != "gemini"]
+    return list(dict.fromkeys(parts))
+
+
+def infer_backend_from_models(models: list[str], default: str = "agy") -> str:
+    """`claude` when every model is a `claude-*` model, else `default` (`D20`)."""
+    if models and all(m.startswith("claude-") for m in models):
+        return "claude"
     return default
 
 
@@ -221,6 +250,9 @@ class PromptSessionRecord:
     conversations: list[ConversationRecord] = field(default_factory=list)
     fix_attempts: list[dict[str, Any]] = field(default_factory=list)
     updated_at: str = ""
+    # Session stopped at the session time limit; the next pass resumes it (D22).
+    timed_out_session_id: str | None = None
+    timed_out_backend: str | None = None
 
     def get_latest_record(self) -> ConversationRecord | None:
         """Return ONLY the record matching `latest_conversation_id` (never stale older sessions)."""
@@ -242,7 +274,7 @@ class PromptSessionRecord:
 
     def models_used(self) -> list[str]:
         models = [rec.model for rec in self.conversations if rec.model and rec.model.strip()]
-        return list(dict.fromkeys(models)) or ["gemini"]
+        return list(dict.fromkeys(models)) or ["unknown"]
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -254,6 +286,8 @@ class PromptSessionRecord:
             "updated_at": self.updated_at,
             "conversations": [c.to_dict() for c in self.conversations],
             "fix_attempts": list(self.fix_attempts),
+            "timed_out_session_id": self.timed_out_session_id,
+            "timed_out_backend": self.timed_out_backend,
         }
 
     @classmethod
@@ -297,6 +331,8 @@ class PromptSessionRecord:
             conversations=convs,
             fix_attempts=fixes,
             updated_at=str(raw.get("updated_at") or ""),
+            timed_out_session_id=_clean_optional_str(raw.get("timed_out_session_id")),
+            timed_out_backend=_clean_optional_str(raw.get("timed_out_backend")),
         )
 
 
@@ -465,7 +501,12 @@ def _load_metrics_by_slug(
         out_tok = int(rec.get("output_tokens") or rec.get("output_tokens_estimate") or 0)
         steps = int(rec.get("total_steps") or rec.get("steps") or 0)
         dur = float(rec.get("session_duration_seconds") or rec.get("duration_seconds") or 0.0)
-        backend = str(rec.get("backend") or rec.get("agent") or "agy")
+        # A record without a backend keeps it empty, so the migration can infer it from the
+        # models (`D20`); `agy` is only the pricing default.
+        recorded_backend = str(rec.get("backend") or rec.get("agent") or "").strip()
+        backend = recorded_backend or infer_backend_from_models(
+            clean_model_labels(str(rec.get("model") or "")), default="agy"
+        )
         model = str(rec.get("model") or ("gemini" if backend == "agy" else backend))
         raw_cost = float(rec.get("estimated_cost_usd") or rec.get("cost_usd") or 0.0)
         cost = (
@@ -499,7 +540,7 @@ def _load_metrics_by_slug(
                 ),
                 "cost_usd": round(cost, 4),
                 "model": model,
-                "backend": backend,
+                "backend": recorded_backend,
                 "timestamp": ts or (str(prev.get("timestamp") or "") if prev else ""),
                 "_tot": tot_now,
             }
@@ -575,6 +616,19 @@ def _backfill_usage_with_stats_row(
         after_sum.cost_usd, 2
     ) > round(stats_row.estimated_cost_usd, 2)
     return not exceeds_stats
+
+
+def _relabel_migrated_conversations(convs: list[ConversationRecord]) -> None:
+    """Fix the model and backend labels of v1 conversations; usage is left as recorded (`D20`).
+
+    v1 rows carry a comma-joined model label such as `claude-opus-5-5, <synthetic>, gemini`
+    and no backend: a conversation whose models are all `claude-*` is a Claude conversation.
+    """
+    for conv in convs:
+        models = clean_model_labels(conv.model)
+        conv.model = ", ".join(models) if models else "unknown"
+        if not conv.backend:
+            conv.backend = infer_backend_from_models(models, default="agy")
 
 
 def ensure_repo_migrated(
@@ -732,7 +786,7 @@ def ensure_repo_migrated(
                         cost_usd=float(mrec.get("cost_usd") or 0.0),
                     ),
                     model=str(mrec.get("model") or (stats_row.model if stats_row else "gemini")),
-                    backend=str(mrec.get("backend") or "agy"),
+                    backend=str(mrec.get("backend") or ""),
                 )
             )
 
@@ -748,7 +802,7 @@ def ensure_repo_migrated(
                     current_context_tokens=0,
                     billed_usage=BilledUsage(),
                     model=stats_row.model if stats_row else "gemini",
-                    backend="agy",
+                    backend="",
                 )
             )
 
@@ -764,10 +818,11 @@ def ensure_repo_migrated(
                     current_context_tokens=0,
                     billed_usage=BilledUsage(),
                     model=stats_row.model or "gemini",
-                    backend="agy",
+                    backend="",
                 )
             )
 
+        _relabel_migrated_conversations(convs)
         stats_synced = _backfill_usage_with_stats_row(convs, stats_row)
         latest_cid = v1_cid or (convs[-1].conversation_id if convs else None)
 
@@ -1026,8 +1081,8 @@ def record_conversation_turn(
             steps=initial_steps,
             current_context_tokens=max(0, current_context_tokens),
             billed_usage=initial_usage,
-            model=model or "gemini",
-            backend=backend or "agy",
+            model=model or "unknown",
+            backend=backend or "unknown",
         )
         p_rec.conversations.append(existing)
     else:
@@ -1059,7 +1114,7 @@ def record_conversation_turn(
             )
         elif usage_delta is not None:
             existing.billed_usage = existing.billed_usage.add(usage_delta)
-        if model and model != "gemini":
+        if model and model not in {"gemini", "unknown"}:
             existing.model = model
         if backend:
             existing.backend = backend
@@ -1103,6 +1158,133 @@ def mark_conversation_ended_reason(
                 save_daemon_session_state(session_state_file, state)
             return True
     return False
+
+
+def mark_session_timed_out(
+    session_state_file: Path,
+    *,
+    prompt_slug: str,
+    conversation_id: str,
+    backend: str,
+    repo_root: Path | str = "",
+) -> None:
+    """Record that `conversation_id` hit the session time limit, so the next pass resumes it."""
+    clean_cid = conversation_id.strip()
+    if not clean_cid:
+        return
+    state = load_daemon_session_state(session_state_file)
+    p_rec = state.sessions_by_prompt.get(prompt_slug)
+    if p_rec is None:
+        root_str = str(Path(repo_root).resolve()) if repo_root else state.repo_root
+        p_rec = PromptSessionRecord(
+            prompt_slug=prompt_slug, prompt_name=f"{prompt_slug}.md", repo_root=root_str
+        )
+        state.sessions_by_prompt[prompt_slug] = p_rec
+    p_rec.timed_out_session_id = clean_cid
+    p_rec.timed_out_backend = backend or None
+    p_rec.updated_at = _utc_iso()
+    for rec in reversed(p_rec.conversations):
+        if rec.conversation_id == clean_cid:
+            rec.ended_reason = "timed_out"
+            break
+    save_daemon_session_state(session_state_file, state)
+
+
+def get_timed_out_session(
+    session_state_file: Path, prompt_slug: str
+) -> tuple[str, str | None] | None:
+    """Return `(session_id, backend)` of the timed-out session recorded for `prompt_slug`."""
+    if not session_state_file.is_file():
+        return None
+    p_rec = load_daemon_session_state(session_state_file).sessions_by_prompt.get(prompt_slug)
+    if p_rec is None or not p_rec.timed_out_session_id:
+        return None
+    return p_rec.timed_out_session_id, p_rec.timed_out_backend
+
+
+def clear_timed_out_session(session_state_file: Path, prompt_slug: str) -> None:
+    """Forget the timed-out session of `prompt_slug` (resumed, or replaced by a fresh one)."""
+    if not session_state_file.is_file():
+        return
+    state = load_daemon_session_state(session_state_file)
+    p_rec = state.sessions_by_prompt.get(prompt_slug)
+    if p_rec is None or p_rec.timed_out_session_id is None:
+        return
+    p_rec.timed_out_session_id = None
+    p_rec.timed_out_backend = None
+    save_daemon_session_state(session_state_file, state)
+
+
+def record_backend_conversation(
+    session_state_file: Path,
+    *,
+    repo_root: Path,
+    prompt_slug: str,
+    conversation_id: str,
+    backend: str,
+    kind: ConversationKind = "initial",
+    ended_reason: EndedReason | None = None,
+    telemetry: Mapping[str, Any] | None = None,
+    wall_duration_seconds: float = 0.0,
+    completed_at: datetime.datetime | float | None = None,
+    model_override: str | None = None,
+) -> ConversationRecord:
+    """Record one claude/codex turn of `conversation_id` in `sessions_by_prompt` (`D20`).
+
+    `telemetry` is the session's cumulative transcript telemetry (`SessionTelemetry.to_dict`):
+    steps, billed usage, duration and cost. The model is the transcript's model, else the
+    `--model` override, else `"unknown"`.
+    """
+    tel = telemetry or {}
+    in_tok = int(tel.get("input_tokens") or 0)
+    cw_tok = int(tel.get("cache_write_tokens") or 0)
+    cr_tok = int(tel.get("cache_read_tokens") or tel.get("cached_input_tokens") or 0)
+    out_tok = int(tel.get("output_tokens") or 0)
+    tel_model = str(tel.get("model") or "").strip()
+    if tel_model in {"", backend, "<synthetic>"}:
+        tel_model = ""
+    eff_model = tel_model or (model_override or "").strip() or "unknown"
+    cost = float(tel.get("estimated_cost_usd") or tel.get("cost_usd") or 0.0)
+    if cost <= 0.0 and (in_tok or cw_tok or cr_tok or out_tok):
+        cost = calculate_token_cost(
+            eff_model,
+            backend=backend,
+            input_tokens=in_tok,
+            cache_write_tokens=cw_tok,
+            cache_read_tokens=cr_tok,
+            output_tokens=out_tok,
+        )
+    transcript_dur = float(tel.get("duration_seconds") or 0.0)
+    duration = transcript_dur if transcript_dur > 0.0 else round(wall_duration_seconds, 1)
+    started = tel.get("start_time")
+
+    state = load_daemon_session_state(session_state_file)
+    rec = record_conversation_turn(
+        state,
+        prompt_slug=prompt_slug,
+        conversation_id=conversation_id,
+        kind=kind,
+        ended_reason=ended_reason,
+        repo_root=repo_root,
+        prompt_name=f"{prompt_slug}.md",
+        completed_at=completed_at,
+        started_at=str(started) if isinstance(started, str) and started else None,
+        total_steps_snapshot=int(tel.get("total_steps") or tel.get("num_turns") or 0),
+        usage_snapshot=BilledUsage(
+            input_tokens=in_tok,
+            cache_write_tokens=cw_tok,
+            cache_read_tokens=cr_tok,
+            output_tokens=out_tok,
+            duration_seconds=duration,
+            cost_usd=round(cost, 4),
+        ),
+        model=eff_model,
+        backend=backend,
+    )
+    if rec.model in {"gemini", "unknown"} and eff_model not in {"gemini", "unknown"}:
+        rec.model = eff_model
+    save_daemon_session_state(session_state_file, state)
+    return rec
 
 
 def sync_conversation_from_transcript(
@@ -1195,8 +1377,13 @@ def build_phase_metrics_record(
     fallback_conv_id: str | None = None,
     fallback_metrics: Mapping[str, Any] | None = None,
     timestamp: str | None = None,
+    active_backend: str | None = None,
 ) -> dict[str, Any]:
-    """Build an authoritative `daemon_metrics.jsonl` phase record from aggregated `billed_usage`."""
+    """Build an authoritative `daemon_metrics.jsonl` phase record from aggregated `billed_usage`.
+
+    The backend and model never default to agy/gemini: they come from the recorded
+    conversations, else from `active_backend`, else `"unknown"` (`D20`).
+    """
     clean_slug = prompt_slug.removesuffix("-impl")
     p_rec = state.sessions_by_prompt.get(prompt_slug) or state.sessions_by_prompt.get(clean_slug)
     convs = list(p_rec.conversations) if p_rec is not None else []
@@ -1219,9 +1406,9 @@ def build_phase_metrics_record(
         latest_cid: str | None = (p_rec.latest_conversation_id if p_rec else None) or convs[
             -1
         ].conversation_id
-        models = p_rec.models_used() if p_rec is not None else ["gemini"]
+        models = p_rec.models_used() if p_rec is not None else ["unknown"]
         primary_model = ", ".join(models)
-        backend_name = convs[-1].backend or "agy"
+        backend_name = convs[-1].backend or active_backend or "unknown"
 
         last_initial_idx = -1
         for idx, c in enumerate(convs):
@@ -1260,8 +1447,8 @@ def build_phase_metrics_record(
         total_steps = int(fb.get("steps") or fb.get("total_steps") or 0)
         conv_count = 1 if (fallback_conv_id or tot_tok > 0 or total_steps > 0) else 0
         latest_cid = fallback_conv_id
-        primary_model = str(fb.get("model") or "gemini")
-        backend_name = str(fb.get("backend") or "agy")
+        primary_model = str(fb.get("model") or "unknown")
+        backend_name = str(fb.get("backend") or active_backend or "unknown")
         discarded_cost_usd = cost_usd if status == "session_failed" else 0.0
         heal_cost_usd = 0.0
 

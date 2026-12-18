@@ -53,6 +53,14 @@ class GhRestError(RuntimeError):
     """A REST call failed; the message mimics what `gh` would print on stderr."""
 
 
+class MissingBaseBranchError(ValueError):
+    """`gh pr create` was called without `--base` (`D19`).
+
+    Raised out of `GhRestTranslator.run()` instead of being turned into an exit code: falling
+    back to the repository's default branch could open the PR against a feature branch.
+    """
+
+
 def is_translated_gh_command(cmd: Sequence[str]) -> bool:
     """True for the `gh` commands that need GraphQL and are emulated over REST."""
     if len(cmd) < 3 or executable_stem(str(cmd[0])) != "gh":
@@ -442,8 +450,15 @@ class GhRestTranslator:
         stdin: str | None,
     ) -> str:
         head = _opt(options, "--head")
-        base = _opt(options, "--base") or str(self.repo().get("default_branch") or "main")
+        base = _opt(options, "--base")
         title = _opt(options, "--title", "-t")
+        if not base:
+            # Never fall back to the repository's default branch: it can be a feature branch,
+            # and Orchestack must open PRs against the base branch it resolved (D19).
+            raise MissingBaseBranchError(
+                "pr create needs an explicit --base: Orchestack never falls back to the "
+                "repository's default branch"
+            )
         if not head or not title:
             raise GhRestError("pr create needs --head and --title in cloud-container mode")
         payload: dict[str, Any] = {
