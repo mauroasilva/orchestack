@@ -214,6 +214,9 @@ class SessionTelemetry:
     mtime: float = 0.0
     title: str = ""
     source_path: str = ""
+    # True when a Claude `result` event (authoritative cost and usage) backed this record.
+    # Used to pick one source when a session is seen twice; not serialized.
+    has_result_event: bool = False
 
     def __post_init__(self) -> None:
         if self.cache_read_tokens == 0 and self.cached_input_tokens > 0:
@@ -781,6 +784,36 @@ def parse_session_transcript(
 # ---------------------------------------------------------------------------
 
 
+def _claude_usage_tuple(usage: Mapping[str, Any]) -> tuple[int, int, int, int]:
+    """Return `(input, cache_write, cache_read, output)` tokens of a Claude `usage` block."""
+    return (
+        int(usage.get("input_tokens") or 0),
+        int(usage.get("cache_creation_input_tokens") or usage.get("cache_write_tokens") or 0),
+        int(
+            usage.get("cache_read_input_tokens")
+            or usage.get("cache_read_tokens")
+            or usage.get("cached_input_tokens")
+            or 0
+        ),
+        int(usage.get("output_tokens") or 0),
+    )
+
+
+def _sum_usage(values: Sequence[tuple[int, int, int, int]]) -> tuple[int, int, int, int]:
+    return (
+        sum(v[0] for v in values),
+        sum(v[1] for v in values),
+        sum(v[2] for v in values),
+        sum(v[3] for v in values),
+    )
+
+
+def _add_usage(
+    a: tuple[int, int, int, int], b: tuple[int, int, int, int]
+) -> tuple[int, int, int, int]:
+    return (a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3])
+
+
 def parse_claude_events_telemetry(
     events: Sequence[dict[str, Any]],
     *,
@@ -789,23 +822,27 @@ def parse_claude_events_telemetry(
     mtime: float = 0.0,
     slug_map: Mapping[str, str] | None = None,
 ) -> SessionTelemetry | None:
-    """Parse Claude Code stream-json or project JSONL events into `SessionTelemetry`."""
+    """Parse Claude Code stream-json or project JSONL events into `SessionTelemetry` (`D20`).
+
+    Claude writes one line per content block of an assistant message, each repeating the
+    message's `usage`: usage is counted once per `message.id`, keeping the last line seen
+    (lines without an id count individually). Each `result` event closes one `claude -p`
+    run and is the authority for that run's cost, usage and `num_turns`; assistant lines
+    after the last `result` (a run that was stopped, for example at the session time limit)
+    are counted from their own usage. Steps are `num_turns` for runs with a `result`, and
+    unique assistant messages otherwise.
+    """
     if not events:
         return None
 
+    zero: tuple[int, int, int, int] = (0, 0, 0, 0)
     session_id = default_session_id
     model = ""
     total_steps = 0
-    num_turns = 0
-    result_input_tokens = 0
-    result_cache_write_tokens = 0
-    result_cache_read_tokens = 0
-    result_output_tokens = 0
-    has_result_usage = False
-    assistant_input_tokens = 0
-    assistant_cache_write_tokens = 0
-    assistant_cache_read_tokens = 0
-    assistant_output_tokens = 0
+    totals = zero
+    unpriced = zero
+    has_result_event = False
+    segment: dict[str, tuple[int, int, int, int]] = {}
     explicit_cost_usd: float | None = None
     explicit_duration_ms: float = 0.0
     tool_counts: dict[str, int] = {}
@@ -815,7 +852,6 @@ def parse_claude_events_telemetry(
     sample_texts: list[str] = []
 
     for idx, ev in enumerate(events):
-        total_steps += 1
         ev_type = str(ev.get("type") or "")
 
         sid = ev.get("session_id") or ev.get("sessionId")
@@ -830,7 +866,7 @@ def parse_claude_events_telemetry(
 
         if ev_type == "system" and ev.get("subtype") == "init":
             m_val = ev.get("model")
-            if isinstance(m_val, str) and m_val.strip():
+            if isinstance(m_val, str) and m_val.strip() and m_val.strip() != "<synthetic>":
                 model = m_val.strip()
 
         elif ev_type in {"user", "human"}:
@@ -858,23 +894,24 @@ def parse_claude_events_telemetry(
             msg = ev.get("message")
             if isinstance(msg, dict):
                 m_val = msg.get("model")
-                if isinstance(m_val, str) and m_val.strip() and not model:
+                if (
+                    isinstance(m_val, str)
+                    and m_val.strip()
+                    and m_val.strip() != "<synthetic>"
+                    and not model
+                ):
                     model = m_val.strip()
+                raw_id = msg.get("id")
+                msg_key = (
+                    f"id:{raw_id.strip()}"
+                    if isinstance(raw_id, str) and raw_id.strip()
+                    else f"line:{idx}"
+                )
                 msg_usage = msg.get("usage")
                 if isinstance(msg_usage, dict):
-                    assistant_input_tokens += int(msg_usage.get("input_tokens") or 0)
-                    assistant_cache_write_tokens += int(
-                        msg_usage.get("cache_creation_input_tokens")
-                        or msg_usage.get("cache_write_tokens")
-                        or 0
-                    )
-                    assistant_cache_read_tokens += int(
-                        msg_usage.get("cache_read_input_tokens")
-                        or msg_usage.get("cache_read_tokens")
-                        or msg_usage.get("cached_input_tokens")
-                        or 0
-                    )
-                    assistant_output_tokens += int(msg_usage.get("output_tokens") or 0)
+                    segment[msg_key] = _claude_usage_tuple(msg_usage)
+                else:
+                    segment.setdefault(msg_key, zero)
 
                 content_list = msg.get("content")
                 if isinstance(content_list, list):
@@ -893,40 +930,33 @@ def parse_claude_events_telemetry(
             tool_counts[tname] = tool_counts.get(tname, 0) + 1
 
         elif ev_type == "result":
+            has_result_event = True
             m_val = ev.get("model")
             if isinstance(m_val, str) and m_val.strip() and not model:
                 model = m_val.strip()
 
+            segment_usage = _sum_usage(list(segment.values()))
+            usage = ev.get("usage")
+            run_usage = _claude_usage_tuple(usage) if isinstance(usage, dict) else segment_usage
+            totals = _add_usage(totals, run_usage)
+
             turns_val = ev.get("num_turns")
             if isinstance(turns_val, (int, float)) and int(turns_val) > 0:
-                num_turns += int(turns_val)
+                total_steps += int(turns_val)
             else:
-                num_turns += 1
+                total_steps += max(len(segment), 1)
 
             cost_val = ev.get("total_cost_usd")
             if cost_val is None:
                 cost_val = ev.get("cost_usd")
             if isinstance(cost_val, (int, float)):
                 explicit_cost_usd = (explicit_cost_usd or 0.0) + float(cost_val)
+            else:
+                unpriced = _add_usage(unpriced, run_usage)
 
             dur_val = ev.get("duration_ms") or ev.get("duration_api_ms")
             if isinstance(dur_val, (int, float)) and float(dur_val) > 0:
                 explicit_duration_ms += float(dur_val)
-
-            usage = ev.get("usage")
-            if isinstance(usage, dict):
-                has_result_usage = True
-                result_input_tokens += int(usage.get("input_tokens") or 0)
-                result_cache_write_tokens += int(
-                    usage.get("cache_creation_input_tokens") or usage.get("cache_write_tokens") or 0
-                )
-                result_cache_read_tokens += int(
-                    usage.get("cache_read_input_tokens")
-                    or usage.get("cache_read_tokens")
-                    or usage.get("cached_input_tokens")
-                    or 0
-                )
-                result_output_tokens += int(usage.get("output_tokens") or 0)
 
             denials = ev.get("permission_denials")
             if isinstance(denials, list):
@@ -935,18 +965,18 @@ def parse_claude_events_telemetry(
             res_text = ev.get("result")
             if isinstance(res_text, str) and idx < 25:
                 sample_texts.append(res_text)
+            segment = {}
+
+    # Assistant messages after the last `result` (or a transcript with no `result` at all).
+    trailing_usage = _sum_usage(list(segment.values()))
+    totals = _add_usage(totals, trailing_usage)
+    unpriced = _add_usage(unpriced, trailing_usage)
+    total_steps += len(segment)
 
     if not session_id:
         session_id = source_path.stem if source_path is not None else "claude-session"
 
-    input_tokens = result_input_tokens if has_result_usage else assistant_input_tokens
-    cache_write_tokens = (
-        result_cache_write_tokens if has_result_usage else assistant_cache_write_tokens
-    )
-    cache_read_tokens = (
-        result_cache_read_tokens if has_result_usage else assistant_cache_read_tokens
-    )
-    output_tokens = result_output_tokens if has_result_usage else assistant_output_tokens
+    input_tokens, cache_write_tokens, cache_read_tokens, output_tokens = totals
     total_tokens = input_tokens + cache_write_tokens + cache_read_tokens + output_tokens
 
     if explicit_duration_ms > 0:
@@ -955,16 +985,15 @@ def parse_claude_events_telemetry(
         duration_s = _compute_duration_from_timestamps(timestamps)
 
     effective_model = model or "claude"
-    if explicit_cost_usd is not None:
-        cost_usd = explicit_cost_usd
-    else:
-        cost_usd = calculate_token_cost(
+    cost_usd = explicit_cost_usd or 0.0
+    if sum(unpriced) > 0:
+        cost_usd += calculate_token_cost(
             effective_model,
             backend="claude",
-            input_tokens=input_tokens,
-            cache_write_tokens=cache_write_tokens,
-            cache_read_tokens=cache_read_tokens,
-            output_tokens=output_tokens,
+            input_tokens=unpriced[0],
+            cache_write_tokens=unpriced[1],
+            cache_read_tokens=unpriced[2],
+            output_tokens=unpriced[3],
         )
 
     src_name = source_path.name if source_path is not None else ""
@@ -988,7 +1017,7 @@ def parse_claude_events_telemetry(
         prompt_num=prompt_num,
         prompt_slug=slug,
         total_steps=total_steps,
-        num_turns=num_turns if num_turns > 0 else total_steps,
+        num_turns=total_steps,
         input_tokens=input_tokens,
         cache_write_tokens=cache_write_tokens,
         cache_read_tokens=cache_read_tokens,
@@ -1003,7 +1032,178 @@ def parse_claude_events_telemetry(
         permission_denials_count=denials_count,
         mtime=mtime,
         source_path=str(source_path) if source_path else "",
+        has_result_event=has_result_event,
     )
+
+
+def split_claude_events_by_session(
+    events: Sequence[dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Group Claude events by `session_id`, in order (`D20`).
+
+    A daemon log (`logs/session-<stem>.log`) holds every turn of a prompt, possibly from
+    several sessions. Events without a session id join the session seen last.
+    """
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    current = ""
+    for ev in events:
+        sid = ev.get("session_id") or ev.get("sessionId")
+        if isinstance(sid, str) and sid.strip():
+            current = sid.strip()
+        grouped.setdefault(current, []).append(ev)
+    if "" in grouped and len(grouped) > 1:
+        orphan = grouped.pop("")
+        first = next(iter(grouped))
+        grouped[first] = orphan + grouped[first]
+    return grouped
+
+
+def _read_claude_events(file_path: Path) -> tuple[list[dict[str, Any]], float] | None:
+    if not file_path.is_file():
+        return None
+    try:
+        raw_text = file_path.read_text(encoding="utf-8", errors="replace")
+        mtime = file_path.stat().st_mtime
+    except OSError:
+        return None
+    events = parse_claude_stream_jsonl(raw_text)
+    if not any(
+        ev.get("type") in {"system", "assistant", "user", "human", "result", "tool_use"}
+        for ev in events
+    ):
+        return None
+    return events, mtime
+
+
+def parse_claude_log_sessions(
+    file_path: Path,
+    slug_map: Mapping[str, str] | None = None,
+) -> list[SessionTelemetry]:
+    """Parse a stream-json log into one `SessionTelemetry` per Claude session it holds."""
+    read = _read_claude_events(file_path)
+    if read is None:
+        return []
+    events, mtime = read
+    results: list[SessionTelemetry] = []
+    for sid, sess_events in split_claude_events_by_session(events).items():
+        tel = parse_claude_events_telemetry(
+            sess_events,
+            default_session_id=sid or file_path.stem,
+            source_path=file_path,
+            mtime=mtime,
+            slug_map=slug_map,
+        )
+        if tel is not None:
+            results.append(tel)
+    return results
+
+
+def find_claude_project_transcript(
+    session_id: str,
+    *,
+    repo_root: Path | None = None,
+    projects_dir: Path | None = None,
+) -> Path | None:
+    """Locate `<projects_dir>/<repo slug>/<session_id>.jsonl` (any project as a fallback)."""
+    base = projects_dir if projects_dir is not None else DEFAULT_CLAUDE_PROJECTS_DIR
+    if not session_id or not base.is_dir():
+        return None
+    if repo_root is not None:
+        direct = base / project_slug_for_repo(repo_root) / f"{session_id}.jsonl"
+        if direct.is_file():
+            return direct
+    try:
+        return next((c for c in base.rglob(f"{session_id}.jsonl") if c.is_file()), None)
+    except OSError:
+        return None
+
+
+def extract_claude_session_telemetry(
+    session_id: str,
+    *,
+    cli_log_path: Path | None = None,
+    repo_root: Path | None = None,
+    projects_dir: Path | None = None,
+) -> SessionTelemetry | None:
+    """Telemetry for Claude session `session_id` (`D20`).
+
+    The daemon's stream-json log (`logs/session-<stem>.log`) is read first: its `result`
+    events carry the billed cost. The `~/.claude/projects/<slug>/<session_id>.jsonl`
+    transcript is the fallback.
+    """
+    if not session_id:
+        return None
+    if cli_log_path is not None:
+        for tel in parse_claude_log_sessions(cli_log_path):
+            if tel.session_id == session_id and (tel.total_tokens > 0 or tel.has_result_event):
+                return tel
+    transcript = find_claude_project_transcript(
+        session_id, repo_root=repo_root, projects_dir=projects_dir
+    )
+    if transcript is not None:
+        from_transcript = parse_claude_session_file(transcript)
+        if from_transcript is not None:
+            from_transcript.session_id = session_id
+            return from_transcript
+    return None
+
+
+def extract_codex_session_telemetry(
+    session_id: str,
+    *,
+    cli_log_path: Path | None = None,
+    sessions_dir: Path | None = None,
+) -> SessionTelemetry | None:
+    """Telemetry for Codex thread `session_id`: the daemon log first, then `~/.codex/sessions`."""
+    if not session_id:
+        return None
+    if cli_log_path is not None and cli_log_path.is_file():
+        try:
+            events = parse_codex_jsonl(cli_log_path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            events = []
+        tel = parse_codex_events_telemetry(
+            events, default_session_id=session_id, source_path=cli_log_path
+        )
+        if tel is not None and tel.session_id == session_id and tel.total_tokens > 0:
+            return tel
+    base = sessions_dir if sessions_dir is not None else DEFAULT_CODEX_SESSIONS_DIR
+    try:
+        candidates = [p for p in base.rglob(f"*{session_id}*.jsonl") if p.is_file()]
+    except OSError:
+        candidates = []
+    for cand in sorted(candidates):
+        tel = parse_codex_session_file(cand)
+        if tel is not None:
+            tel.session_id = session_id
+            return tel
+    return None
+
+
+def dedupe_session_telemetry(sessions: Sequence[SessionTelemetry]) -> list[SessionTelemetry]:
+    """Keep one record per session id, preferring the one backed by a `result` event (`D20`).
+
+    A Claude session appears both in the daemon's stream-json log and in its projects
+    transcript; adding the two would double its tokens and cost.
+    """
+    chosen: dict[str, SessionTelemetry] = {}
+    order: list[str] = []
+    for sess in sessions:
+        key = sess.session_id
+        if key not in chosen:
+            chosen[key] = sess
+            order.append(key)
+            continue
+        current = chosen[key]
+        if sess.has_result_event and not current.has_result_event:
+            if not sess.prompt_num and current.prompt_num:
+                sess.prompt_num = current.prompt_num
+                sess.prompt_slug = current.prompt_slug
+            chosen[key] = sess
+        elif not current.prompt_num and sess.prompt_num:
+            current.prompt_num = sess.prompt_num
+            current.prompt_slug = sess.prompt_slug
+    return [chosen[k] for k in order]
 
 
 def parse_claude_session_file(
@@ -1481,11 +1681,8 @@ def parse_daemon_log_file(
     if codex_telemetry is not None:
         return [codex_telemetry]
 
-    claude_telemetry = parse_claude_session_file(file_path, slug_map=slug_map)
-    if claude_telemetry is not None:
-        return [claude_telemetry]
-
-    return []
+    # A daemon log can hold several Claude sessions (initial, review, CI heal): one each.
+    return parse_claude_log_sessions(file_path, slug_map=slug_map)
 
 
 # ---------------------------------------------------------------------------
@@ -1726,11 +1923,19 @@ def collect_multi_agent_telemetry(
                     by_key[key] = item
                 else:
                     existing = by_key[key]
-                    if not existing.prompt_num and item.prompt_num:
+                    if item.has_result_event and not existing.has_result_event:
+                        # The stream-json log carries the billed `result` totals (D20).
+                        if not item.prompt_num and existing.prompt_num:
+                            item.prompt_num = existing.prompt_num
+                            item.prompt_slug = existing.prompt_slug
+                        by_key[key] = item
+                    elif not existing.prompt_num and item.prompt_num:
                         existing.prompt_num = item.prompt_num
                         existing.prompt_slug = item.prompt_slug
 
-    all_sessions = sorted(by_key.values(), key=lambda s: (s.mtime, s.session_id))
+    all_sessions = dedupe_session_telemetry(
+        sorted(by_key.values(), key=lambda s: (s.mtime, s.session_id))
+    )
     by_prompt: dict[str, list[SessionTelemetry]] = {}
     for sess in all_sessions:
         if sess.prompt_num:
@@ -2413,6 +2618,8 @@ def _normalize_report_input(
             s = _coerce_session_telemetry(raw_s)
             if s.prompt_num:
                 by_prompt.setdefault(s.prompt_num, []).append(s)
+
+    by_prompt = {pnum: dedupe_session_telemetry(lst) for pnum, lst in by_prompt.items()}
 
     for pnum, sess_list in by_prompt.items():
         if pnum not in effective_slug_map and sess_list:

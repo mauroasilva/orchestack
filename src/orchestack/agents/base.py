@@ -31,6 +31,8 @@ class AgentSessionResult:
     last_response: str
     cli_log_offset: int = 0
     turn_start_time: float = 0.0
+    timed_out: bool = False
+    elapsed_seconds: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -67,10 +69,13 @@ class AgentBackend(Protocol):
         prompt: str,
         repo_root: Path,
         session_id: str | None = None,
-        timeout: int = 1800,
+        timeout: int | None = None,
         cli_log_path: Path | None = None,
     ) -> AgentSessionResult:
-        """Execute a single agent turn against `repo_root`, optionally resuming `session_id`."""
+        """Execute a single agent turn against `repo_root`, optionally resuming `session_id`.
+
+        `timeout` is the session limit in seconds; `None` means no limit (D22).
+        """
         ...
 
     def get_latest_session_id(

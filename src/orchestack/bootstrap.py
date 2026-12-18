@@ -8,10 +8,18 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import tomllib
 from collections.abc import Callable
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
+
+from orchestack.config import (
+    RepoPaths,
+    load_repo_paths,
+    render_orchestack_toml,
+    validate_config_file,
+)
 
 PHASE_0000_SLUG = "0000-bootstrap-plan-and-prompts"
 PHASE_0000_FILENAME = f"{PHASE_0000_SLUG}.md"
@@ -40,7 +48,7 @@ def is_phase_0000_prompt(prompt_path: Path | str | None) -> bool:
 
 def _read_recorded_initial_state(repo_root: Path) -> RepoBootstrapState | None:
     """Read `.daemon/bootstrap_state.json` if present."""
-    state_file = repo_root / ".daemon" / BOOTSTRAP_STATE_FILENAME
+    state_file = repo_root / load_repo_paths(repo_root).daemon_dir / BOOTSTRAP_STATE_FILENAME
     if not state_file.is_file():
         return None
     try:
@@ -59,7 +67,7 @@ def _read_recorded_initial_state(repo_root: Path) -> RepoBootstrapState | None:
 
 def has_queued_implementation_prompts(repo_root: Path) -> bool:
     """Return True if `prompts/queued/` has at least one `NNNN-*.md` (`NNNN != '0000'`)."""
-    queued_dir = repo_root / "prompts" / "queued"
+    queued_dir = repo_root / load_repo_paths(repo_root).queued_dir
     if not queued_dir.is_dir():
         return False
     for entry in queued_dir.iterdir():
@@ -74,7 +82,8 @@ def has_queued_implementation_prompts(repo_root: Path) -> bool:
 def detect_repo_bootstrap_state(repo_root: Path) -> RepoBootstrapState:
     """Detect whether `repo_root` is `QUEUE_READY`, `BRIEF_ONLY`, or `EMPTY_REPO`."""
     resolved_root = Path(repo_root).resolve()
-    implemented_dir = resolved_root / "prompts" / "implemented"
+    rel = load_repo_paths(resolved_root)
+    implemented_dir = resolved_root / rel.implemented_dir
 
     # 1. QUEUE_READY if prompts/queued has any NNNN != 0000 or prompts/implemented has any NNNN-*.md
     if has_queued_implementation_prompts(resolved_root):
@@ -90,7 +99,7 @@ def detect_repo_bootstrap_state(repo_root: Path) -> RepoBootstrapState:
 
     # 2. Check if an active EMPTY_REPO bootstrap recorded its initial state while Phase 0000
     # is actively queued on disk
-    phase_0000_queued = (resolved_root / "prompts" / "queued" / PHASE_0000_FILENAME).is_file()
+    phase_0000_queued = (resolved_root / rel.queued_dir / PHASE_0000_FILENAME).is_file()
     recorded = _read_recorded_initial_state(resolved_root)
     if phase_0000_queued and recorded == RepoBootstrapState.EMPTY_REPO:
         return RepoBootstrapState.EMPTY_REPO
@@ -186,19 +195,53 @@ def check_phase_0000_skeleton_files(
         except OSError:
             missing.append(rel_path)
 
-    for rel_dir in ("prompts/queued", "prompts/implemented", "docs/learnings"):
+    rel = load_repo_paths(resolved_root)
+    for rel_dir in (rel.queued_dir, rel.implemented_dir, rel.learnings_dir):
         if not (resolved_root / rel_dir).is_dir():
             missing.append(rel_dir)
 
     return len(missing) == 0, missing
 
 
+def phase_0000_config_problems(repo_root: Path) -> str | None:
+    """Describe what is wrong with the agent-written `.orchestack.toml`, or None (`D19`).
+
+    A missing file is not reported here; unread tables or keys and invalid TOML are.
+    """
+    config_file = Path(repo_root) / ".orchestack.toml"
+    if not config_file.is_file():
+        return None
+    try:
+        issues = validate_config_file(config_file)
+    except (tomllib.TOMLDecodeError, OSError) as exc:
+        return f".orchestack.toml is not valid TOML: {exc}"
+    if not issues:
+        return None
+    listed = "\n".join(f"- {issue.message}" for issue in issues)
+    return (
+        ".orchestack.toml has tables or keys that Orchestack does not read:\n"
+        f"{listed}\n"
+        "Use only the tables and keys of the `.orchestack.toml` schema in the Phase 0000 prompt."
+    )
+
+
 def scaffold_phase_0000_prompt(
     repo_root: Path,
     state: RepoBootstrapState | None = None,
+    *,
+    base_branch: str = "main",
+    branch_prefix: str = "orchestack",
+    paths: RepoPaths | None = None,
 ) -> Path:
-    """Record bootstrap state and create `prompts/queued/0000-bootstrap-plan-and-prompts.md`."""
+    """Record bootstrap state and create `<queued_dir>/0000-bootstrap-plan-and-prompts.md`.
+
+    The prompt carries the exact `.orchestack.toml` schema that `orchestack init` writes
+    (`D19`); the Definition of Done rejects any other table or key.
+    """
     resolved_root = Path(repo_root).resolve()
+    rel = paths or load_repo_paths(resolved_root)
+    q_dir, i_dir, l_dir = rel.queued_dir, rel.implemented_dir, rel.learnings_dir
+    questions_rel = f"{rel.daemon_dir}/{PHASE_0000_QUESTIONS_FILENAME}"
     effective_state = state if state is not None else detect_repo_bootstrap_state(resolved_root)
     if effective_state == RepoBootstrapState.QUEUE_READY:
         effective_state = (
@@ -207,15 +250,15 @@ def scaffold_phase_0000_prompt(
             else RepoBootstrapState.EMPTY_REPO
         )
 
-    queued_dir = resolved_root / "prompts" / "queued"
-    implemented_dir = resolved_root / "prompts" / "implemented"
-    learnings_dir = resolved_root / "docs" / "learnings"
+    queued_dir = resolved_root / q_dir
+    implemented_dir = resolved_root / i_dir
+    learnings_dir = resolved_root / l_dir
     for directory in (queued_dir, implemented_dir, learnings_dir):
         directory.mkdir(parents=True, exist_ok=True)
 
     _, missing = check_phase_0000_skeleton_files(resolved_root, effective_state)
 
-    daemon_dir = resolved_root / ".daemon"
+    daemon_dir = resolved_root / rel.daemon_dir
     daemon_dir.mkdir(parents=True, exist_ok=True)
     state_file = daemon_dir / BOOTSTRAP_STATE_FILENAME
     state_file.write_text(
@@ -223,7 +266,7 @@ def scaffold_phase_0000_prompt(
             {
                 "bootstrap_state": effective_state.value,
                 "initial_state": effective_state.value,
-                "phase_0000_prompt": f"prompts/queued/{PHASE_0000_FILENAME}",
+                "phase_0000_prompt": f"{q_dir}/{PHASE_0000_FILENAME}",
                 "missing_skeleton_files": missing,
             },
             indent=2,
@@ -254,8 +297,8 @@ def scaffold_phase_0000_prompt(
             "   - Create `docs/BRIEF.md` (initial project brief draft),\n"
             "   - `docs/KICKOFF.md`, `docs/PROTOCOL.md`, `docs/PLAN.md`, "
             "`docs/LICENSE-HEADER.md`, `README.md`,\n"
-            "   - `prompts/queued/`, `prompts/implemented/`, `docs/learnings/`,\n"
-            "   - `.orchestack.toml`, and `.gitignore` "
+            f"   - `{q_dir}/`, `{i_dir}/`, `{l_dir}/`,\n"
+            "   - `.orchestack.toml` (exactly the schema below), and `.gitignore` "
             "(ignoring `.daemon/` and `docs/PR_DESCRIPTION.md`)."
         )
     else:
@@ -272,11 +315,17 @@ def scaffold_phase_0000_prompt(
             "1. **Scaffold the Skeleton Repository**:\n"
             "   - Create `docs/KICKOFF.md`, `docs/PROTOCOL.md`, `docs/PLAN.md`, "
             "`docs/LICENSE-HEADER.md`, `README.md`,\n"
-            "   - `prompts/queued/`, `prompts/implemented/`, `docs/learnings/`,\n"
-            "   - `.orchestack.toml`, and `.gitignore` "
+            f"   - `{q_dir}/`, `{i_dir}/`, `{l_dir}/`,\n"
+            "   - `.orchestack.toml` (exactly the schema below), and `.gitignore` "
             "(ignoring `.daemon/` and `docs/PR_DESCRIPTION.md`)."
         )
 
+    schema_text = render_orchestack_toml(
+        base_branch=base_branch,
+        branch_prefix=branch_prefix,
+        check_cmd="make check",
+        paths=rel,
+    ).rstrip("\n")
     prompt_lines = [
         "# 0000 — Bootstrap Architecture Plan & Implementation Prompt Queue",
         "",
@@ -288,11 +337,21 @@ def scaffold_phase_0000_prompt(
         "## Objective",
         "Interview the user iteratively via PR/MR comments—**assuming nothing**—until you have "
         "complete clarity to finalize `docs/BRIEF.md`, `docs/PLAN.md`, and the entire "
-        "implementation prompt queue (`prompts/queued/0001-*.md`, `0002-*.md`, ...).",
+        f"implementation prompt queue (`{q_dir}/0001-*.md`, `0002-*.md`, ...).",
         "",
         "## Workflow & Deliverables",
         "",
         skeleton_items,
+        "",
+        "## `.orchestack.toml` schema",
+        "Write `.orchestack.toml` with exactly these tables and keys. Change the values to fit "
+        "the project (for example `check_cmd` to its verification command, or `backend` to "
+        "`claude` or `codex`), but add no other table or key: Orchestack reads nothing else, "
+        "and the Definition of Done fails on any unread table or key.",
+        "",
+        "```toml",
+        schema_text,
+        "```",
         "",
         "2. **Assume Nothing — Summarize Understanding in `docs/PR_DESCRIPTION.md`**:",
         "   - Write `docs/PR_DESCRIPTION.md` containing a clear, structured summary of what you "
@@ -301,15 +360,15 @@ def scaffold_phase_0000_prompt(
         "   - Orchestack uses `docs/PR_DESCRIPTION.md` as the initial PR description so the user "
         "can review your understanding immediately.",
         "",
-        "3. **Iterative PR-Comment Interview via `.daemon/phase0000_questions.md`**:",
+        f"3. **Iterative PR-Comment Interview via `{questions_rel}`**:",
         "   - Whenever **any** requirement, architectural decision, target stack, verification "
         "command, constraint, or phase boundary is ambiguous or underspecified, "
         "**do not guess or assume**.",
         "   - Write a **numbered list of questions** (`1. ...`, `2. ...`, `3. ...`) to "
-        "`.daemon/phase0000_questions.md` (and include the same numbered list at the end "
+        f"`{questions_rel}` (and include the same numbered list at the end "
         "of your response).",
-        f"   - **Keep `prompts/queued/{PHASE_0000_FILENAME}` in `prompts/queued/`** "
-        "(do **not** move it to `prompts/implemented/` yet) while questions remain open.",
+        f"   - **Keep `{q_dir}/{PHASE_0000_FILENAME}` in `{q_dir}/`** "
+        f"(do **not** move it to `{i_dir}/` yet) while questions remain open.",
         "   - End your turn cleanly so Orchestack can commit the skeleton/updates, open or "
         "update the PR with `docs/PR_DESCRIPTION.md`, and post your numbered list of questions "
         "as a PR comment for the user to answer.",
@@ -319,11 +378,10 @@ def scaffold_phase_0000_prompt(
         "     1. Finalize `docs/BRIEF.md` and `docs/PLAN.md` (including all architectural "
         "decisions and the complete Phase Prompt Index).",
         "     2. Generate all self-contained implementation phase prompts "
-        "(`prompts/queued/0001-*.md`, `0002-*.md`, ...).",
-        "     3. Delete `.daemon/phase0000_questions.md` if it exists.",
-        f"     4. Move `prompts/queued/{PHASE_0000_FILENAME}` to "
-        f"`prompts/implemented/{PHASE_0000_FILENAME}`.",
-        "     5. Write `docs/learnings/0000-bootstrap-plan-and-prompts-learnings.md` "
+        f"(`{q_dir}/0001-*.md`, `0002-*.md`, ...).",
+        f"     3. Delete `{questions_rel}` if it exists.",
+        f"     4. Move `{q_dir}/{PHASE_0000_FILENAME}` to `{i_dir}/{PHASE_0000_FILENAME}`.",
+        f"     5. Write `{l_dir}/0000-bootstrap-plan-and-prompts-learnings.md` "
         "with a `## Summary` section.",
         "     6. Update `docs/PR_DESCRIPTION.md` summarizing the finalized plan "
         "and generated prompt queue.",
@@ -370,7 +428,9 @@ def extract_phase_0000_questions(
 ) -> str | None:
     """Extract numbered Phase 0000 interview questions from file or `agent_summary`."""
     resolved_root = Path(repo_root).resolve()
-    questions_file = resolved_root / ".daemon" / PHASE_0000_QUESTIONS_FILENAME
+    questions_file = (
+        resolved_root / load_repo_paths(resolved_root).daemon_dir / PHASE_0000_QUESTIONS_FILENAME
+    )
 
     if questions_file.is_file():
         try:
@@ -406,16 +466,17 @@ def is_phase_0000_interview_pending(
 ) -> bool:
     """Return True if Phase 0000 is in `prompts/queued/` and has pending interview questions."""
     resolved_root = Path(repo_root).resolve()
+    rel = load_repo_paths(resolved_root)
     target_prompt = (
         Path(prompt_path)
         if prompt_path is not None
-        else resolved_root / "prompts" / "queued" / PHASE_0000_FILENAME
+        else resolved_root / rel.queued_dir / PHASE_0000_FILENAME
     )
     if not is_phase_0000_prompt(target_prompt):
         return False
 
-    queued_file = resolved_root / "prompts" / "queued" / target_prompt.name
-    implemented_file = resolved_root / "prompts" / "implemented" / target_prompt.name
+    queued_file = resolved_root / rel.queued_dir / target_prompt.name
+    implemented_file = resolved_root / rel.implemented_dir / target_prompt.name
     if implemented_file.is_file() or not queued_file.is_file():
         return False
 
@@ -430,8 +491,9 @@ def is_phase_0000_complete(
     """Return True once Phase 0000 is moved to `prompts/implemented/` and `0001+` prompts exist."""
     resolved_root = Path(repo_root).resolve()
     target_name = Path(prompt_path).name if prompt_path is not None else PHASE_0000_FILENAME
-    queued_file = resolved_root / "prompts" / "queued" / target_name
-    implemented_file = resolved_root / "prompts" / "implemented" / target_name
+    rel = load_repo_paths(resolved_root)
+    queued_file = resolved_root / rel.queued_dir / target_name
+    implemented_file = resolved_root / rel.implemented_dir / target_name
 
     if queued_file.is_file() or not implemented_file.is_file():
         return False
@@ -463,7 +525,8 @@ def format_phase_0000_questions_comment(
 def format_phase_0000_completion_comment(repo_root: Path) -> str:
     """Format a PR comment announcing that Phase 0000 bootstrap and prompt queue are complete."""
     resolved_root = Path(repo_root).resolve()
-    queued_dir = resolved_root / "prompts" / "queued"
+    q_rel = load_repo_paths(resolved_root).queued_dir
+    queued_dir = resolved_root / q_rel
     queued_names: list[str] = []
     if queued_dir.is_dir():
         for entry in sorted(queued_dir.glob("*.md")):
@@ -472,7 +535,7 @@ def format_phase_0000_completion_comment(repo_root: Path) -> str:
                 queued_names.append(entry.name)
 
     bullet_list = (
-        "\n".join(f"- `prompts/queued/{name}`" for name in queued_names)
+        "\n".join(f"- `{q_rel}/{name}`" for name in queued_names)
         if queued_names
         else "- *(Prompt queue finalized)*"
     )
@@ -495,7 +558,10 @@ def build_phase_0000_interview_prompt(
     resolved_root = Path(repo_root).resolve()
     state = detect_repo_bootstrap_state(resolved_root)
     comments_block = "\n\n".join(formatted_comments)
-    rel_prompt = f"prompts/queued/{prompt_path.name}"
+    rel = load_repo_paths(resolved_root)
+    q_dir, i_dir, l_dir = rel.queued_dir, rel.implemented_dir, rel.learnings_dir
+    questions_rel = f"{rel.daemon_dir}/{PHASE_0000_QUESTIONS_FILENAME}"
+    rel_prompt = f"{q_dir}/{prompt_path.name}"
 
     brief_note = (
         "- Update and refine `docs/BRIEF.md` with the user's answers "
@@ -518,17 +584,17 @@ def build_phase_0000_interview_prompt(
         "constraints, or phase boundaries remain ambiguous or need follow-up clarification.\n"
         "- **If you have any follow-up questions**:\n"
         "  1. Write the new **numbered list of questions** (`1. ...`, `2. ...`, ...) to "
-        "`.daemon/phase0000_questions.md` (and include them at the end of your response).\n"
-        f"  2. Keep `{rel_prompt}` in `prompts/queued/` "
-        "(do NOT move it to `prompts/implemented/` yet).\n"
+        f"`{questions_rel}` (and include them at the end of your response).\n"
+        f"  2. Keep `{rel_prompt}` in `{q_dir}/` "
+        f"(do NOT move it to `{i_dir}/` yet).\n"
         "  3. Do not run `git commit` or `git push` yourself; the daemon will commit, "
         "update the PR, and post your numbered questions comment.\n"
         "- **If all questions are answered and the user's intent is completely clear**:\n"
         "  1. Finalize `docs/BRIEF.md` and `docs/PLAN.md`.\n"
-        "  2. Generate all implementation prompts (`prompts/queued/0001-*.md`, `0002-*.md`, ...).\n"
-        "  3. Remove `.daemon/phase0000_questions.md` if present.\n"
-        f"  4. Move `{rel_prompt}` to `prompts/implemented/{prompt_path.name}`.\n"
-        "  5. Create `docs/learnings/0000-bootstrap-plan-and-prompts-learnings.md` "
+        f"  2. Generate all implementation prompts (`{q_dir}/0001-*.md`, `0002-*.md`, ...).\n"
+        f"  3. Remove `{questions_rel}` if present.\n"
+        f"  4. Move `{rel_prompt}` to `{i_dir}/{prompt_path.name}`.\n"
+        f"  5. Create `{l_dir}/0000-bootstrap-plan-and-prompts-learnings.md` "
         "with a `## Summary` block.\n"
         "  6. Update `docs/PR_DESCRIPTION.md` summarizing the finalized plan and prompt queue.\n"
         "  7. Do not run `git commit` or `git push` yourself; the daemon handles git operations.\n"

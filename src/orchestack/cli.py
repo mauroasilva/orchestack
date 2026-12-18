@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -21,11 +22,13 @@ from orchestack import DAEMON_STATE_SCHEMA_VERSION, ORCHESTACK_VERSION, __versio
 from orchestack.agents.factory import create_agent_backend, normalize_agent_backend_name
 from orchestack.bootstrap import detect_repo_bootstrap_state
 from orchestack.config import (
+    DEFAULT_SESSION_TIMEOUT_MINUTES,
     RepoConfig,
     configure_runtime,
-    detect_base_branch,
+    detect_base_branch_details,
     detect_check_cmd,
     load_repo_config,
+    render_orchestack_toml,
 )
 from orchestack.daemon_state import ensure_repo_migrated, load_daemon_session_state
 from orchestack.forge.detect import (
@@ -44,6 +47,8 @@ from orchestack.telemetry.reporter import (
     format_telemetry_markdown,
     update_implementation_stats,
 )
+
+logger = logging.getLogger("orchestack.cli")
 
 app = typer.Typer(
     name="orchestack",
@@ -148,6 +153,7 @@ def run_daemon(
     no_require_pr_description: bool = False,
     cloud_container: bool | None = None,
     unsandboxed: bool | None = None,
+    session_timeout: str | int | None = None,
 ) -> None:
     """Configure runtime and invoke `daemon_runner.main()` with constructed CLI arguments."""
     target_root = _resolve_repo_dir(repo)
@@ -163,6 +169,7 @@ def run_daemon(
         auto_whitelist_collaborators=auto_whitelist,
         cloud_container=cloud_container,
         unsandboxed=unsandboxed,
+        session_timeout_minutes=session_timeout,
     )
     daemon_mod = _load_daemon_runner_module()
     configure_runtime(cfg)
@@ -194,6 +201,8 @@ def run_daemon(
         argv.append("--unsandboxed")
     elif unsandboxed is False:
         argv.append("--no-unsandboxed")
+    if session_timeout is not None:
+        argv.extend(["--session-timeout", str(session_timeout)])
     if interval is not None:
         argv.extend(["--poll-interval", str(interval)])
     if max_poll_interval is not None:
@@ -240,7 +249,20 @@ def init_repository(
         raise ValueError(msg)
     normalized_agent = normalize_agent_backend_name(agent)
 
-    effective_base = base_branch if base_branch is not None else detect_base_branch(target_root)
+    if base_branch is not None:
+        effective_base = base_branch
+    else:
+        detection = detect_base_branch_details(target_root)
+        if detection.is_ambiguous:
+            # Never write a guessed base_branch (D19).
+            ambiguity = detection.ambiguity()
+            msg = (
+                ambiguity.message()
+                if ambiguity is not None
+                else "Refusing to guess the base branch; pass --base-branch."
+            )
+            raise ValueError(f"{msg} `orchestack init` needs an explicit --base-branch here.")
+        effective_base = detection.branch
     effective_check = check_cmd if check_cmd is not None else detect_check_cmd(target_root)
 
     queued_dir = target_root / "prompts" / "queued"
@@ -249,27 +271,13 @@ def init_repository(
     toml_path = target_root / ".orchestack.toml"
     gitignore_path = target_root / ".gitignore"
 
-    toml_content = (
-        "# Orchestack repository configuration\n"
-        "[repo]\n"
-        f'base_branch = "{effective_base}"\n'
-        f'branch_prefix = "{branch_prefix}"\n'
-        'queued_dir = "prompts/queued"\n'
-        'implemented_dir = "prompts/implemented"\n'
-        'learnings_dir = "docs/learnings"\n'
-        'pr_description_path = "docs/PR_DESCRIPTION.md"\n'
-        'daemon_dir = ".daemon"\n'
-        "\n"
-        "[dod]\n"
-        f'check_cmd = "{effective_check}"\n'
-        "require_learnings = true\n"
-        "require_pr_description = true\n"
-        "\n"
-        "[forge]\n"
-        f'provider = "{normalized_forge}"\n'
-        "\n"
-        "[agent]\n"
-        f'backend = "{normalized_agent}"\n'
+    toml_content = render_orchestack_toml(
+        base_branch=effective_base,
+        branch_prefix=branch_prefix,
+        check_cmd=effective_check,
+        forge=normalized_forge,
+        agent=normalized_agent,
+        session_timeout_minutes=DEFAULT_SESSION_TIMEOUT_MINUTES,
     )
 
     try:
@@ -346,14 +354,32 @@ def _resolve_effective_agent(config: RepoConfig) -> str:
         return config.agent_type
 
 
+def describe_session_timeout(config: RepoConfig) -> str:
+    """The session time limit and where it came from (`D22`)."""
+    minutes = config.session_timeout_minutes
+    label = "no limit" if minutes == 0 else f"{minutes} min"
+    return f"{label} (from {config.source_of('session_timeout_minutes')})"
+
+
 def collect_repo_status(
     repo_root: Path | None = None,
     *,
     cloud_container: bool | None = None,
+    session_timeout: str | int | None = None,
+    base_branch: str | None = None,
 ) -> dict[str, Any]:
-    """Gather repository configuration, daemon lock, prompt queue, and open PR/MR status."""
+    """Gather repository configuration, daemon lock, prompt queue, and open PR/MR status.
+
+    Also reports where the base branch, branch prefix, check command and session limit came
+    from, the unread `.orchestack.toml` tables and keys, and an ambiguous base branch.
+    """
     target_root = _resolve_repo_dir(repo_root)
-    config = load_repo_config(repo_root=target_root, cloud_container=cloud_container)
+    config = load_repo_config(
+        repo_root=target_root,
+        cloud_container=cloud_container,
+        session_timeout_minutes=session_timeout,
+        base_branch=base_branch,
+    )
     detected_forge = _resolve_effective_forge(config)
     detected_agent = _resolve_effective_agent(config)
 
@@ -433,6 +459,18 @@ def collect_repo_status(
         "base_branch": config.base_branch,
         "branch_prefix": config.branch_prefix,
         "check_cmd": config.check_cmd,
+        "session_timeout_minutes": config.session_timeout_minutes,
+        "session_timeout": describe_session_timeout(config),
+        "setting_sources": {
+            key: config.source_of(key)
+            for key in ("base_branch", "branch_prefix", "check_cmd", "session_timeout_minutes")
+        },
+        "base_branch_ambiguity": (
+            config.base_branch_ambiguity.message()
+            if config.base_branch_ambiguity is not None
+            else None
+        ),
+        "config_issues": [str(issue) for issue in config.config_issues],
         "forge": detected_forge,
         "configured_forge": config.forge_type,
         "agent": detected_agent,
@@ -456,8 +494,14 @@ def run_doctor_checks(
     forge_override: str | None = None,
     agent_override: str | None = None,
     cloud_container: bool | None = None,
+    base_branch_override: str | None = None,
+    session_timeout: str | int | None = None,
 ) -> tuple[bool, list[dict[str, Any]]]:
-    """Run diagnostic checks on `.orchestack.toml`, git remote, forge CLI auth, and agent CLI."""
+    """Run diagnostic checks on `.orchestack.toml`, git remote, forge CLI auth, and agent CLI.
+
+    The `.orchestack.toml` check fails on any unread table or key, and a `base_branch` check
+    fails when the base branch is auto-detected and ambiguous (`D19`).
+    """
     try:
         target_root = _resolve_repo_dir(repo_root)
     except OSError as exc:
@@ -482,14 +526,28 @@ def run_doctor_checks(
                 forge_type=forge_override,
                 agent_type=agent_override,
                 cloud_container=cloud_container,
+                base_branch=base_branch_override,
+                session_timeout_minutes=session_timeout,
             )
-            checks.append(
-                {
-                    "name": "toml_config",
-                    "passed": True,
-                    "detail": f"Valid .orchestack.toml at {config_file}",
-                }
-            )
+            if config.config_issues:
+                checks.append(
+                    {
+                        "name": "toml_config",
+                        "passed": False,
+                        "detail": (
+                            f"{config_file} has settings Orchestack does not read: "
+                            + "; ".join(issue.message for issue in config.config_issues)
+                        ),
+                    }
+                )
+            else:
+                checks.append(
+                    {
+                        "name": "toml_config",
+                        "passed": True,
+                        "detail": f"Valid .orchestack.toml at {config_file}",
+                    }
+                )
         except (tomllib.TOMLDecodeError, ValueError, OSError) as exc:
             checks.append(
                 {
@@ -505,6 +563,8 @@ def run_doctor_checks(
                 forge_type=forge_override,
                 agent_type=agent_override,
                 cloud_container=cloud_container,
+                base_branch=base_branch_override,
+                session_timeout_minutes=session_timeout,
             )
             checks.append(
                 {
@@ -529,6 +589,24 @@ def run_doctor_checks(
             agent_type=agent_override or "agy",
             cloud_container=bool(cloud_container),
         )
+    else:
+        base_source = config.source_of("base_branch")
+        if config.base_branch_ambiguity is not None:
+            checks.append(
+                {
+                    "name": "base_branch",
+                    "passed": False,
+                    "detail": config.base_branch_ambiguity.message(),
+                }
+            )
+        else:
+            checks.append(
+                {
+                    "name": "base_branch",
+                    "passed": True,
+                    "detail": f"{config.base_branch} (from {base_source})",
+                }
+            )
 
     # 2. Check valid git repository & origin remote
     is_git_repo = False
@@ -771,6 +849,18 @@ def main_callback(
         bool,
         typer.Option("--fresh", help="Force a clean branch/session start."),
     ] = False,
+    session_timeout: Annotated[
+        str | None,
+        typer.Option(
+            "--session-timeout",
+            metavar="MINUTES",
+            help=(
+                "Stop an agent session after this many minutes; 0 means no limit "
+                "(default 120; also ORCHESTACK_SESSION_TIMEOUT or "
+                "[agent] session_timeout_minutes)."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Orchestack CLI root callback supporting both subcommands and legacy daemon flags (`D11`)."""
     ensure_utf8_stdio()
@@ -799,6 +889,7 @@ def main_callback(
             effort is not None,
             resume,
             fresh,
+            session_timeout is not None,
         )
     )
     if has_legacy_flags:
@@ -820,6 +911,7 @@ def main_callback(
                 effort=effort,
                 resume=resume,
                 fresh=fresh,
+                session_timeout=session_timeout,
             )
         except (ValueError, OSError) as exc:
             _exit_with_error(exc)
@@ -914,6 +1006,18 @@ def run_cmd_entry(
         bool,
         typer.Option("--fresh", help="Force a clean branch/session start."),
     ] = False,
+    session_timeout: Annotated[
+        str | None,
+        typer.Option(
+            "--session-timeout",
+            metavar="MINUTES",
+            help=(
+                "Stop an agent session after this many minutes; 0 means no limit "
+                "(default 120; also ORCHESTACK_SESSION_TIMEOUT or "
+                "[agent] session_timeout_minutes)."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Launch the Orchestack autonomous daemon against the target repository."""
     try:
@@ -934,6 +1038,7 @@ def run_cmd_entry(
             effort=effort,
             resume=resume,
             fresh=fresh,
+            session_timeout=session_timeout,
         )
     except (ValueError, OSError) as exc:
         _exit_with_error(exc)
@@ -1005,20 +1110,53 @@ def status_cmd_entry(
             help="Use cloud-container mode (GitHub via `gh api` REST only).",
         ),
     ] = None,
+    base_branch: Annotated[
+        str | None,
+        typer.Option("--base-branch", help="Target base branch (e.g. main, master)."),
+    ] = None,
+    session_timeout: Annotated[
+        str | None,
+        typer.Option(
+            "--session-timeout",
+            metavar="MINUTES",
+            help=(
+                "Stop an agent session after this many minutes; 0 means no limit "
+                "(default 120; also ORCHESTACK_SESSION_TIMEOUT or "
+                "[agent] session_timeout_minutes)."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Display target repo configuration, lock status, queued prompts, and open PRs/MRs."""
     try:
-        status_data = collect_repo_status(repo_root=repo, cloud_container=cloud_container)
+        status_data = collect_repo_status(
+            repo_root=repo,
+            cloud_container=cloud_container,
+            session_timeout=session_timeout,
+            base_branch=base_branch,
+        )
     except (ValueError, OSError) as exc:
         _exit_with_error(exc)
+    for issue in status_data["config_issues"]:
+        logger.warning("%s", issue)
+    if status_data["base_branch_ambiguity"]:
+        logger.warning("%s", status_data["base_branch_ambiguity"])
     if as_json:
         typer.echo(json.dumps(status_data, indent=2))
         return
 
+    sources = status_data["setting_sources"]
     lock_str = "LOCKED" if status_data["daemon_locked"] else "unlocked"
     typer.echo(f"Orchestack Status — {status_data['repo_root']}")
     typer.echo(f"  Bootstrap state : {status_data['bootstrap_state']}")
-    typer.echo(f"  Base branch     : {status_data['base_branch']}")
+    typer.echo(f"  Base branch     : {status_data['base_branch']} (from {sources['base_branch']})")
+    if status_data["base_branch_ambiguity"]:
+        typer.echo("                    AMBIGUOUS: run and init refuse to guess (see warning)")
+    typer.echo(
+        f"  Branch prefix   : {status_data['branch_prefix']} (from {sources['branch_prefix']})"
+    )
+    typer.echo(f"  Check command   : {status_data['check_cmd']} (from {sources['check_cmd']})")
+    typer.echo(f"  Session timeout : {status_data['session_timeout']}")
     typer.echo(f"  Forge provider  : {status_data['forge']}")
     typer.echo(f"  Agent backend   : {status_data['agent']}")
     typer.echo(f"  Runtime mode    : {status_data['runtime']}")
@@ -1055,6 +1193,29 @@ def doctor_cmd_entry(
             help="Use cloud-container mode (GitHub via `gh api` REST only).",
         ),
     ] = None,
+    agent: Annotated[
+        str | None,
+        typer.Option(
+            "--agent",
+            help="Coding agent backend to check: agy, claude, or codex (default: [agent] backend).",
+        ),
+    ] = None,
+    base_branch: Annotated[
+        str | None,
+        typer.Option("--base-branch", help="Target base branch (e.g. main, master)."),
+    ] = None,
+    session_timeout: Annotated[
+        str | None,
+        typer.Option(
+            "--session-timeout",
+            metavar="MINUTES",
+            help=(
+                "Stop an agent session after this many minutes; 0 means no limit "
+                "(default 120; also ORCHESTACK_SESSION_TIMEOUT or "
+                "[agent] session_timeout_minutes)."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Run diagnostic checks on git remote, forge CLI auth, agent CLI, and `.orchestack.toml`."""
     if not as_json:
@@ -1063,7 +1224,13 @@ def doctor_cmd_entry(
         except OSError as exc:
             _exit_with_error(exc)
 
-    all_passed, checks = run_doctor_checks(repo_root=repo, cloud_container=cloud_container)
+    all_passed, checks = run_doctor_checks(
+        repo_root=repo,
+        cloud_container=cloud_container,
+        agent_override=agent,
+        base_branch_override=base_branch,
+        session_timeout=session_timeout,
+    )
     if as_json:
         typer.echo(json.dumps({"ok": all_passed, "checks": checks}, indent=2))
         if not all_passed:

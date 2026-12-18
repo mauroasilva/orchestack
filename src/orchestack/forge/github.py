@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import json
 import logging
 import re
@@ -14,6 +16,17 @@ from pathlib import Path
 from typing import Any
 
 from orchestack.forge.base import CICheckResult, PullRequestInfo, ReviewItem
+from orchestack.forge.ci_checks import (
+    CancelledChecksAnalysis,
+    CancelledJob,
+    check_bucket,
+    classify_cancelled_job,
+    format_hung_job_note,
+    hung_step_name,
+    parse_actions_ids,
+    steps_ran,
+    tail_lines,
+)
 from orchestack.forge.gh_rest import GhRestError, GhRestTranslator, is_translated_gh_command
 from orchestack.forge.markers import (
     extract_handled_ids,
@@ -144,9 +157,16 @@ class GitHubForge:
         check_network_fn: Callable[[], bool] | None = None,
         wait_network_fn: Callable[[], bool] | None = None,
         rest_only: bool = False,
+        branch_prefix: str | None = None,
     ) -> None:
         self.repo_root = repo_root
         self.gh_bin = gh_bin
+        # Only PRs whose head branch starts with `<branch_prefix>/` are Orchestack's (`D19`);
+        # None (no prefix configured) lists every open PR.
+        self.branch_prefix = branch_prefix.strip().rstrip("/") if branch_prefix else None
+        self._api_slug_cache: str | None = None
+        # Open PR numbers left out by the last `list_open_prs_raw` (not `<prefix>/*`, D19).
+        self.excluded_open_prs: list[int] = []
         self.daemon_tag = daemon_tag
         self._run_cmd_fn: RunCmdCallable = run_cmd_fn or _default_run_cmd
         self._check_network_fn = check_network_fn
@@ -207,7 +227,12 @@ class GitHubForge:
         return ""
 
     def list_open_prs_raw(self, non_blocking: bool = False) -> list[dict[str, Any]]:
-        """Return raw open pull request dicts from `gh pr list`."""
+        """Return raw open pull request dicts from `gh pr list`.
+
+        With a `branch_prefix`, only PRs whose head branch starts with `<branch_prefix>/` are
+        returned (`D19`). Every dict carries `baseRefName`, empty when GitHub did not report
+        one, so callers can treat an unknown base as a mismatch.
+        """
         while True:
             try:
                 res = self._run_cmd(
@@ -218,7 +243,7 @@ class GitHubForge:
                         "--state",
                         "open",
                         "--json",
-                        "number,title,headRefName,url",
+                        "number,title,headRefName,baseRefName,url",
                     ],
                     check=False,
                 )
@@ -240,10 +265,27 @@ class GitHubForge:
                     logger.warning("Failed to check open PRs: %s", res.stderr)
                     return []
                 data: list[dict[str, Any]] = json.loads(res.stdout)
-                return data
+                return self._scope_open_prs(data)
             except Exception as e:
                 logger.warning("Error checking open PRs: %s", e)
                 return []
+
+    def _scope_open_prs(self, data: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        scoped: list[dict[str, Any]] = []
+        excluded: list[int] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            head = str(item.get("headRefName") or "")
+            if self.branch_prefix is not None and not head.startswith(f"{self.branch_prefix}/"):
+                with contextlib.suppress(TypeError, ValueError):
+                    excluded.append(int(item.get("number") or 0))
+                continue
+            entry = dict(item)
+            entry["baseRefName"] = str(entry.get("baseRefName") or "")
+            scoped.append(entry)
+        self.excluded_open_prs = [n for n in excluded if n]
+        return scoped
 
     def list_open_prs(self, branch_prefix: str | None = None) -> list[PullRequestInfo]:
         """List open pull requests as normalized `PullRequestInfo` objects."""
@@ -259,7 +301,7 @@ class GitHubForge:
                     title=str(item.get("title") or ""),
                     url=str(item.get("url") or ""),
                     head_ref=head_ref,
-                    base_ref=str(item.get("baseRefName") or item.get("base_ref") or "main"),
+                    base_ref=str(item.get("baseRefName") or item.get("base_ref") or ""),
                     state=str(item.get("state") or "OPEN").upper(),
                     is_draft=bool(item.get("isDraft", False)),
                     mergeable=str(item.get("mergeable") or "UNKNOWN"),
@@ -305,7 +347,7 @@ class GitHubForge:
             title=str(pr.get("title") or ""),
             url=str(pr.get("url") or ""),
             head_ref=str(pr.get("headRefName") or branch),
-            base_ref=str(pr.get("baseRefName") or "main"),
+            base_ref=str(pr.get("baseRefName") or ""),
             state=str(pr.get("state") or "UNKNOWN").upper(),
             is_draft=bool(pr.get("isDraft", False)),
             mergeable=str(pr.get("mergeable") or "UNKNOWN"),
@@ -387,7 +429,7 @@ class GitHubForge:
                     "checks",
                     str(pr_number),
                     "--json",
-                    "bucket,name,state,workflow",
+                    "bucket,name,state,workflow,link",
                 ],
                 check=False,
             )
@@ -466,6 +508,171 @@ class GitHubForge:
             failed_logs = "... [truncated output] ...\n" + failed_logs[-MAX_FAILED_LOG_CHARS:]
         return failed_logs
 
+    # ------------------------------------------------------------------ cancelled CI (D21)
+
+    def _api_slug(self) -> str:
+        """`owner/repo` for `gh api` paths, pinned to the target repository."""
+        if self._api_slug_cache is None:
+            self._api_slug_cache = self.get_repo_slug() or "{owner}/{repo}"
+        return self._api_slug_cache
+
+    def _gh_api_json(self, path: str) -> Any:
+        """GET `path` through `gh api` (REST in both modes) and decode JSON, or None."""
+        res = self._run_cmd([self.gh_bin, "api", path], check=False)
+        if res.returncode != 0 or not (res.stdout or "").strip():
+            return None
+        try:
+            return json.loads(res.stdout)
+        except json.JSONDecodeError:
+            return None
+
+    def fetch_job_log(self, job_id: str | int) -> str:
+        """Return the raw log of an Actions job; the endpoint also serves cancelled jobs."""
+        res = self._run_cmd(
+            [self.gh_bin, "api", f"repos/{self._api_slug()}/actions/jobs/{job_id}/logs"],
+            check=False,
+        )
+        return (res.stdout or "") if res.returncode == 0 else ""
+
+    def rerun_failed_jobs(self, run_id: str | int) -> bool:
+        """Re-run the failed and cancelled jobs of workflow run `run_id`."""
+        res = self._run_cmd(
+            [
+                self.gh_bin,
+                "api",
+                "-X",
+                "POST",
+                f"repos/{self._api_slug()}/actions/runs/{run_id}/rerun-failed-jobs",
+            ],
+            check=False,
+        )
+        if res.returncode != 0:
+            logger.warning("Could not re-run failed jobs of run %s: %s", run_id, res.stderr)
+        return res.returncode == 0
+
+    def rerun_cancelled_ci(self, jobs: list[CancelledJob]) -> bool:
+        """Re-run the failed and cancelled jobs of every workflow run in `jobs` (`D21`)."""
+        run_ids = list(dict.fromkeys(j.run_id for j in jobs if j.run_id))
+        results = [self.rerun_failed_jobs(rid) for rid in run_ids]
+        return bool(results) and all(results)
+
+    def _has_newer_run(self, run: dict[str, Any]) -> bool:
+        """True when another run of the same workflow exists for the same head SHA, later."""
+        sha = str(run.get("head_sha") or "")
+        if not sha:
+            return False
+        data = self._gh_api_json(
+            f"repos/{self._api_slug()}/actions/runs?head_sha={sha}&per_page=100"
+        )
+        runs = (data or {}).get("workflow_runs") if isinstance(data, dict) else None
+        if not isinstance(runs, list):
+            return False
+        this_id = run.get("id")
+        this_number = int(run.get("run_number") or 0)
+        for other in runs:
+            if not isinstance(other, dict) or other.get("id") == this_id:
+                continue
+            if run.get("workflow_id") is not None and other.get("workflow_id") != run.get(
+                "workflow_id"
+            ):
+                continue
+            if int(other.get("run_number") or 0) > this_number:
+                return True
+        return False
+
+    def classify_run_cancelled_jobs(self, run_id: str | int) -> list[CancelledJob]:
+        """Classify every cancelled job of the latest attempt of workflow run `run_id`."""
+        slug = self._api_slug()
+        run = self._gh_api_json(f"repos/{slug}/actions/runs/{run_id}")
+        run_map: dict[str, Any] = run if isinstance(run, dict) else {}
+        newer = self._has_newer_run(run_map) if run_map else False
+        jobs_data = self._gh_api_json(f"repos/{slug}/actions/runs/{run_id}/jobs?per_page=100")
+        raw_jobs = (jobs_data or {}).get("jobs") if isinstance(jobs_data, dict) else None
+        results: list[CancelledJob] = []
+        for job in raw_jobs if isinstance(raw_jobs, list) else []:
+            if not isinstance(job, dict) or str(job.get("conclusion") or "") != "cancelled":
+                continue
+            job_id = str(job.get("id") or "")
+            anns = self._gh_api_json(f"repos/{slug}/check-runs/{job_id}/annotations") or []
+            messages = [
+                str(a.get("message") or "").strip()
+                for a in anns
+                if isinstance(a, dict) and str(a.get("message") or "").strip()
+            ]
+            steps = job.get("steps") if isinstance(job.get("steps"), list) else []
+            results.append(
+                CancelledJob(
+                    name=str(job.get("name") or job_id),
+                    kind=classify_cancelled_job(
+                        annotations=messages, steps_ran=steps_ran(steps), newer_run_exists=newer
+                    ),
+                    run_id=str(run_id),
+                    job_id=job_id,
+                    head_sha=str(run_map.get("head_sha") or job.get("head_sha") or ""),
+                    run_attempt=int(run_map.get("run_attempt") or job.get("run_attempt") or 1),
+                    annotations=messages,
+                    hung_step=hung_step_name(steps),
+                    url=str(job.get("html_url") or ""),
+                )
+            )
+        return results
+
+    def analyze_cancelled_checks(
+        self, pr_number: int | str, checks: list[dict[str, Any]]
+    ) -> CancelledChecksAnalysis:
+        """Classify each `cancel`-bucket check of PR `pr_number` (`D21`).
+
+        A check whose link names no Actions run (or whose run cannot be read) is `other`.
+        """
+        cancelled = [c for c in checks if check_bucket(c) == "cancel"]
+        if not cancelled:
+            return CancelledChecksAnalysis()
+        by_run: dict[str, list[CancelledJob]] = {}
+        jobs: list[CancelledJob] = []
+        for check in cancelled:
+            name = str(check.get("name") or "unknown")
+            link = str(check.get("link") or check.get("detailsUrl") or check.get("url") or "")
+            run_id, job_id = parse_actions_ids(link)
+            match: CancelledJob | None = None
+            if run_id:
+                if run_id not in by_run:
+                    by_run[run_id] = self.classify_run_cancelled_jobs(run_id)
+                run_jobs = by_run[run_id]
+                match = next((j for j in run_jobs if job_id and j.job_id == job_id), None) or next(
+                    (j for j in run_jobs if j.name == name), None
+                )
+            if match is None:
+                match = CancelledJob(
+                    name=name, kind="other", run_id=run_id or "", job_id=job_id or "", url=link
+                )
+            else:
+                match = dataclasses.replace(match, name=name)
+            jobs.append(match)
+        logger.debug("PR #%s cancelled checks: %s", pr_number, [j.to_dict() for j in jobs])
+        return CancelledChecksAnalysis(jobs=jobs)
+
+    def _time_limit_run_payload(self, run: dict[str, Any]) -> dict[str, Any] | None:
+        """For a cancelled run, return heal details if a job hit the time limit, else None."""
+        run_id = run.get("databaseId")
+        if run_id is None:
+            return None
+        hung = [j for j in self.classify_run_cancelled_jobs(run_id) if j.kind == "time_limit"]
+        if not hung:
+            return None
+        notes: list[str] = []
+        for job in hung:
+            raw_log = self.fetch_job_log(job.job_id) if job.job_id else ""
+            notes.append(format_hung_job_note(job, log_tail=tail_lines(raw_log, 120)))
+        failed_logs = "\n\n".join(notes)
+        if len(failed_logs) > MAX_FAILED_LOG_CHARS:
+            failed_logs = "... [truncated output] ...\n" + failed_logs[-MAX_FAILED_LOG_CHARS:]
+        payload = dict(run)
+        payload["failed_logs"] = failed_logs
+        payload["billing_or_quota_failure"] = False
+        payload["cancel_kind"] = "time_limit"
+        payload["hung_jobs"] = [j.to_dict() for j in hung]
+        return payload
+
     def fetch_latest_failed_ci_run(self, branch_name: str) -> dict[str, Any] | None:
         """Check if the latest workflow run for `branch_name` failed and fetch its logs."""
         res = self._run_cmd(
@@ -489,6 +696,9 @@ class GitHubForge:
             if not runs:
                 return None
             run: dict[str, Any] = runs[0]
+            if run.get("status") == "completed" and run.get("conclusion") == "cancelled":
+                # A job killed at the execution-time limit ends `cancelled`; heal it (D21).
+                return self._time_limit_run_payload(run)
             if run.get("status") == "completed" and run.get("conclusion") in (
                 "failure",
                 "timed_out",

@@ -221,16 +221,49 @@ provider = "auto"
 
 [agent]
 backend = "agy"
+session_timeout_minutes = 120
 # model = "..."  # optional; omit to use the agent CLI's own default model
 ```
+
+#### Readable tables and keys
+
+Orchestack reads only these tables and keys (top-level scalars with the same names are read too):
+
+| Table | Keys |
+| :--- | :--- |
+| `[repo]` | `base_branch`, `branch_prefix`, `queued_dir`, `implemented_dir`, `learnings_dir`, `pr_description_path`, `daemon_dir`, `companion_repos`, `auto_merge_base_branch` |
+| `[dod]` | `check_cmd`, `require_learnings`, `require_pr_description` |
+| `[forge]` | `provider`, `host`, `project`, `auto_whitelist_collaborators`, `trusted_authors` |
+| `[agent]` | `backend`, `model`, `session_timeout_minutes`, `heal_effort`, `kv_cache_ttl_seconds`, `prompt_cache_ttl_seconds`, `max_conversation_steps`, `max_resume_context_tokens`, `max_conversation_context_tokens`, `cold_reprefill_context_tokens` |
+| `[orchestack]` | `cloud_container`, `unsandboxed` |
+
+Any other table or key is reported with the location it belongs in, for example `[project] base_branch is not read; move it to [repo] base_branch`. `run` and `status` log a warning for each one, and `doctor` fails. There are no aliases: `[project]`, `[paths]` and `[verify]` are not read.
+
+The `[repo]` path keys are honoured everywhere (prompt queue, Definition of Done, Phase 0000, daemon state). They must be relative to the repository root: absolute paths and paths that leave the repository are rejected.
+
+#### Base branch
+
+The base branch resolves as `--base-branch` > `ORCHESTACK_BASE_BRANCH` > `[repo] base_branch` > auto-detection. Auto-detection reads `origin/HEAD` (the forge's default branch). When `origin/HEAD` names a branch other than `main` or `master` while `origin/main` or `origin/master` also exists, Orchestack refuses to guess. `run` stops before syncing anything (`--dry-run` only warns), `status` and `doctor` report it, and `init` will not write it. Name the base with `--base-branch` or `[repo] base_branch`. The `run` banner and `status` print the base branch, branch prefix, check command and session timeout, each with where it came from.
+
+#### Which pull requests Orchestack manages
+
+Orchestack manages only open PRs/MRs whose head branch is `<branch_prefix>/*`. Other open PRs are logged once and otherwise ignored: they do not block the queue and get no CI-heal or review handling. If one of Orchestack's PRs targets a base other than the resolved base branch, the run stops before syncing or branching and names the PR, its base and the resolved base.
+
+#### Agent session timeout
+
+Every agent turn (initial, resume, CI heal, review) on every backend is limited to `session_timeout_minutes`, default 120. Set it with `--session-timeout MINUTES` (on `run`, `status` and `doctor`), `ORCHESTACK_SESSION_TIMEOUT`, or `[agent] session_timeout_minutes`, in that order of precedence; `0` means no limit. A session that hits the limit keeps its branch and working tree. Its session id and partial telemetry are recorded, and the run exits non-zero. The next run, including a cloud-container `--once` pass, resumes that session; it starts a fresh one only if the resume fails.
+
+#### CI conclusions
+
+CI counts as green only when every check passed or was skipped and at least one passed. A cancelled check is never green. A job that never got a runner is re-run once, and if that is cancelled too, Orchestack posts one "CI blocked on runner capacity" comment. A job cancelled at the CI time limit starts a CI-heal session with the job's log. A run superseded by a newer run on the same commit is ignored. Any other cancellation is reported once. Orchestack never ticks the Definition of Done CI box or starts a heal for a cancellation.
 
 ### Subcommands
 
 | Command | Description |
 | :--- | :--- |
-| `orchestack init` | Scaffold `.orchestack.toml`, prompt/learnings directories, and `.gitignore` entries. |
-| `orchestack doctor` | Check `.orchestack.toml`, `origin` remote, `gh`/`glab` auth, and agent CLI availability. |
-| `orchestack status` | Show bootstrap state, lock status, queued/implemented prompts, and open PRs/MRs (`--json` supported). |
+| `orchestack init` | Scaffold `.orchestack.toml`, prompt/learnings directories, and `.gitignore` entries. Refuses an ambiguous auto-detected base branch without `--base-branch`. |
+| `orchestack doctor` | Check `.orchestack.toml` (fails on unread tables or keys), the base branch, `origin` remote, `gh`/`glab` auth, and agent CLI availability (`--agent`, default `[agent] backend`; also `--base-branch`, `--session-timeout`). |
+| `orchestack status` | Show bootstrap state, each setting with its source, the session timeout, lock status, queued/implemented prompts, and open PRs/MRs (`--json` supported; also `--base-branch`, `--session-timeout`). |
 | `orchestack run` | Launch the autonomous prompt queue, CI auto-healer, and PR/MR review daemon. |
 | `orchestack telemetry` | Report steps, tool calls, tokens, and estimated USD cost across `agy`, `claude`, and `codex`. |
 | `orchestack version` | Print the installed Orchestack version. |
@@ -241,7 +274,8 @@ backend = "agy"
 - `--agent <agy|claude|codex>` — Coding agent backend (`ORCHESTACK_AGENT`).
 - `--forge <auto|github|gitlab>` — Forge provider; `auto` detects from `origin` URL (`ORCHESTACK_FORGE`).
 - `--check-cmd "<cmd>"` — Definition-of-Done check command; auto-detects `make check`, `pytest`, `npm test`, `cargo test`, or `go test ./...` (`ORCHESTACK_CHECK_CMD`).
-- `--base-branch <name>` / `--branch-prefix <prefix>` — Base branch and feature branch prefix.
+- `--base-branch <name>` / `--branch-prefix <prefix>` — Base branch and feature branch prefix (`ORCHESTACK_BASE_BRANCH`, `ORCHESTACK_BRANCH_PREFIX`). Required when the auto-detected base is ambiguous; see [Base branch](#base-branch).
+- `--session-timeout <minutes>` — Limit for each agent turn (`ORCHESTACK_SESSION_TIMEOUT`, `[agent] session_timeout_minutes`; default 120, `0` = no limit); see [Agent session timeout](#agent-session-timeout). Also accepted by `status` and `doctor`.
 - `--model <name>` / `--effort <low|medium|high|none>` — Override the agent model or reasoning effort. Without `--model` (or `[agent] model` in `.orchestack.toml`), each agent CLI (`agy`, `claude`, `codex`) uses its own default model.
 - `--interval <seconds>` — Polling interval between PR/MR CI and review checks.
 - `--once` — Run a single cycle and exit.

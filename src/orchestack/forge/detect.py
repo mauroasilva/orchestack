@@ -159,6 +159,7 @@ def create_forge_provider(
             # directory, which differs from `--repo` when the CLI runs elsewhere.
             run_cmd_fn=run_cmd_fn or functools.partial(_default_run_cmd, cwd=config.repo_root),
             rest_only=config.cloud_container,
+            branch_prefix=config.branch_prefix,
         )
     if provider == "gitlab":
         return GitLabForge(
@@ -167,6 +168,7 @@ def create_forge_provider(
             project_path=project_path,
             host=host,
             run_cmd_fn=run_cmd_fn,
+            branch_prefix=config.branch_prefix,
         )
 
     msg = f"Unsupported forge provider: {provider!r}"

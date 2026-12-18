@@ -616,7 +616,7 @@ class CodexAgent:
         prompt: str,
         repo_root: Path,
         session_id: str | None = None,
-        timeout: int = 1800,
+        timeout: int | None = None,
         cli_log_path: Path | None = None,
     ) -> AgentSessionResult:
         """Execute a single Codex turn against `repo_root`."""
@@ -635,6 +635,7 @@ class CodexAgent:
             )
         )
         run_kwargs: dict[str, Any] = {"input": prompt} if via_stdin else {}
+        timed_out = False
         try:
             res = subprocess.run(
                 cmd,
@@ -651,6 +652,7 @@ class CodexAgent:
             stdout = res.stdout or ""
             stderr = res.stderr or ""
         except subprocess.TimeoutExpired as exc:
+            timed_out = True
             exit_code = 124
             stdout = (
                 exc.stdout.decode("utf-8", errors="replace")
@@ -709,6 +711,8 @@ class CodexAgent:
             last_response=last_response,
             cli_log_offset=cli_log_offset,
             turn_start_time=turn_start_time,
+            timed_out=timed_out,
+            elapsed_seconds=max(0.0, time.time() - turn_start_time),
         )
 
     def _find_rollout_file(self, session_id: str) -> Path | None:

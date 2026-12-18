@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import re
@@ -16,6 +17,14 @@ from pathlib import Path
 from typing import Any
 
 from orchestack.forge.base import CICheckResult, PullRequestInfo, ReviewItem
+from orchestack.forge.ci_checks import (
+    CancelledChecksAnalysis,
+    CancelledJob,
+    check_bucket,
+    classify_cancelled_job,
+    format_hung_job_note,
+    tail_lines,
+)
 from orchestack.forge.github import (
     _DOD_CI_CHECKBOX_RE,
     CI_BILLING_OR_QUOTA_PATTERNS,
@@ -120,6 +129,19 @@ def classify_gitlab_ci_status(status: str | None) -> str:
     return "pending"
 
 
+_GITLAB_CANCELLED_STATUSES = frozenset({"canceled", "cancelled", "canceling"})
+
+
+def gitlab_check_bucket(status: str | None) -> str:
+    """Map a GitLab job/pipeline status to a `gh pr checks` bucket (`canceled` -> `cancel`)."""
+    lowered = (status or "").strip().lower()
+    if lowered in _GITLAB_CANCELLED_STATUSES:
+        return "cancel"
+    if lowered == "skipped":
+        return "skipping"
+    return classify_gitlab_ci_status(status)
+
+
 def is_gitlab_ci_quota_failure(item_or_logs: dict[str, Any] | str | None) -> bool:
     """Return True if a GitLab job/pipeline dict or trace log indicates CI quota exhaustion."""
     if not item_or_logs:
@@ -182,8 +204,13 @@ class GitLabForge:
         sleep_fn: Callable[[float], None] = time.sleep,
         vuln_findings_max_attempts: int = 3,
         vuln_findings_retry_seconds: float = 5.0,
+        branch_prefix: str | None = None,
     ) -> None:
         self.repo_root = repo_root
+        # Only MRs whose source branch starts with `<branch_prefix>/` are Orchestack's (`D19`).
+        self.branch_prefix = branch_prefix.strip().rstrip("/") if branch_prefix else None
+        # Open MR numbers left out by the last `list_open_prs_raw` (not `<prefix>/*`, D19).
+        self.excluded_open_prs: list[int] = []
         self.glab_bin = glab_bin
         self._project_path = project_path.strip("/") if project_path else None
         self.host = host
@@ -271,7 +298,7 @@ class GitLabForge:
             or default_branch
         )
         base_ref = str(
-            item.get("target_branch") or item.get("baseRefName") or item.get("base_ref") or "main"
+            item.get("target_branch") or item.get("baseRefName") or item.get("base_ref") or ""
         )
         url = str(item.get("web_url") or item.get("url") or "")
         state = normalize_gitlab_mr_state(str(item.get("state") or "opened"))
@@ -305,14 +332,35 @@ class GitLabForge:
             normalized["number"] = int(normalized["iid"])
         if "headRefName" not in normalized and normalized.get("source_branch"):
             normalized["headRefName"] = str(normalized["source_branch"])
-        if "baseRefName" not in normalized and normalized.get("target_branch"):
-            normalized["baseRefName"] = str(normalized["target_branch"])
+        if not normalized.get("baseRefName"):
+            # An MR without a reported target is an unknown base (""), never "main" (`D19`).
+            normalized["baseRefName"] = str(normalized.get("target_branch") or "")
         if "url" not in normalized and normalized.get("web_url"):
             normalized["url"] = str(normalized["web_url"])
         return normalized
 
+    def _scope_open_mrs(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        scoped = [self._normalize_raw_mr_dict(d) for d in items if isinstance(d, dict)]
+        if self.branch_prefix is None:
+            self.excluded_open_prs = []
+            return scoped
+        prefix = f"{self.branch_prefix}/"
+        ours = [d for d in scoped if str(d.get("headRefName") or "").startswith(prefix)]
+        excluded: list[int] = []
+        for d in scoped:
+            if d in ours:
+                continue
+            with contextlib.suppress(TypeError, ValueError):
+                excluded.append(int(d.get("number") or 0))
+        self.excluded_open_prs = [n for n in excluded if n]
+        return ours
+
     def list_open_prs_raw(self, non_blocking: bool = False) -> list[dict[str, Any]]:
-        """Return raw open merge request dicts from `glab mr list` or `glab api`."""
+        """Return raw open merge request dicts from `glab mr list` or `glab api`.
+
+        With a `branch_prefix`, only MRs whose source branch starts with `<branch_prefix>/` are
+        returned, each with `baseRefName` (empty when GitLab reported no target) (`D19`).
+        """
         while True:
             try:
                 res = self._run_cmd(
@@ -330,7 +378,7 @@ class GitLabForge:
                     )
                     if api_res.returncode == 0 and api_res.stdout and api_res.stdout.strip():
                         data: list[dict[str, Any]] = json.loads(api_res.stdout)
-                        return [self._normalize_raw_mr_dict(d) for d in data if isinstance(d, dict)]
+                        return self._scope_open_mrs(data)
 
                     err_text = (res.stderr or api_res.stderr or "").lower()
                     network_down = (
@@ -352,7 +400,7 @@ class GitLabForge:
                 if not res.stdout or not res.stdout.strip():
                     return []
                 parsed: list[dict[str, Any]] = json.loads(res.stdout)
-                return [self._normalize_raw_mr_dict(d) for d in parsed if isinstance(d, dict)]
+                return self._scope_open_mrs(parsed)
             except Exception as e:
                 logger.warning("Error checking open MRs: %s", e)
                 return []
@@ -687,13 +735,16 @@ class GitLabForge:
                 status_raw = str(job.get("status") or "")
                 checks.append(
                     {
-                        "bucket": classify_gitlab_ci_status(status_raw),
+                        "bucket": gitlab_check_bucket(status_raw),
                         "name": str(job.get("name") or f"job-{job.get('id') or 'unknown'}"),
                         "state": status_raw,
                         "workflow": "GitLab CI",
                         "id": job.get("id"),
                         "failure_reason": job.get("failure_reason"),
                         "url": str(job.get("web_url") or job.get("url") or ""),
+                        "started_at": job.get("started_at"),
+                        "pipeline_id": pipeline_id,
+                        "sha": str(latest.get("sha") or ""),
                     }
                 )
             return checks
@@ -701,7 +752,7 @@ class GitLabForge:
         pipeline_status = str(latest.get("status") or "")
         return [
             {
-                "bucket": classify_gitlab_ci_status(pipeline_status),
+                "bucket": gitlab_check_bucket(pipeline_status),
                 "name": f"pipeline-{pipeline_id or 'latest'}",
                 "state": pipeline_status,
                 "workflow": "GitLab CI",
@@ -855,6 +906,126 @@ class GitLabForge:
                 unique.append(f)
         return unique
 
+    # ------------------------------------------------------------------ canceled CI (D21)
+
+    def _classify_cancelled_gitlab_job(
+        self, job: Mapping[str, Any], *, pipeline_id: Any, sha: str, newer: bool
+    ) -> CancelledJob:
+        job_id = str(job.get("id") or "")
+        trace = self.get_job_trace(job_id) if job_id else ""
+        signals = [str(job.get("failure_reason") or ""), tail_lines(trace, 40)]
+        kind = classify_cancelled_job(
+            annotations=[s for s in signals if s],
+            steps_ran=bool(job.get("started_at")),
+            newer_run_exists=newer,
+        )
+        return CancelledJob(
+            name=str(job.get("name") or job_id),
+            kind=kind,
+            run_id=str(pipeline_id or ""),
+            job_id=job_id,
+            head_sha=sha,
+            annotations=[s for s in signals[:1] if s],
+            hung_step=None,
+            url=str(job.get("web_url") or job.get("url") or ""),
+        )
+
+    def _has_newer_pipeline(self, pr_number: int | str, pipeline_id: Any, sha: str) -> bool:
+        if not sha or pipeline_id is None:
+            return False
+        for pipe in self.get_mr_pipelines(pr_number):
+            if not isinstance(pipe, dict) or str(pipe.get("sha") or "") != sha:
+                continue
+            try:
+                if int(pipe.get("id") or 0) > int(pipeline_id):
+                    return True
+            except (TypeError, ValueError):
+                continue
+        return False
+
+    def analyze_cancelled_checks(
+        self, pr_number: int | str, checks: list[dict[str, Any]]
+    ) -> CancelledChecksAnalysis:
+        """Classify each canceled GitLab job of MR `pr_number` like GitHub's (`D21`).
+
+        GitLab has no check annotations: a job that never started (`started_at` empty) never
+        got a runner, and the job trace or `failure_reason` reveals an execution-time limit.
+        """
+        cancelled = [c for c in checks if check_bucket(c) == "cancel"]
+        newer_cache: dict[str, bool] = {}
+        jobs: list[CancelledJob] = []
+        for check in cancelled:
+            pipeline_id = check.get("pipeline_id")
+            sha = str(check.get("sha") or "")
+            key = str(pipeline_id)
+            if key not in newer_cache:
+                newer_cache[key] = self._has_newer_pipeline(pr_number, pipeline_id, sha)
+            jobs.append(
+                self._classify_cancelled_gitlab_job(
+                    check, pipeline_id=pipeline_id, sha=sha, newer=newer_cache[key]
+                )
+            )
+        return CancelledChecksAnalysis(jobs=jobs)
+
+    def retry_job(self, job_id: str | int) -> bool:
+        """Retry GitLab job `job_id` (`POST projects/:id/jobs/:job_id/retry`)."""
+        res = self._run_cmd(
+            [
+                self.glab_bin,
+                "api",
+                "-X",
+                "POST",
+                f"projects/{self.encoded_project_path}/jobs/{job_id}/retry",
+            ],
+            check=False,
+        )
+        if res.returncode != 0:
+            logger.warning("Could not retry GitLab job %s: %s", job_id, res.stderr)
+        return res.returncode == 0
+
+    def rerun_cancelled_ci(self, jobs: Sequence[CancelledJob]) -> bool:
+        """Retry each canceled job in `jobs`; True when every retry was accepted."""
+        results = [self.retry_job(j.job_id) for j in jobs if j.job_id]
+        return bool(results) and all(results)
+
+    def _time_limit_pipeline_payload(
+        self, pipeline: Mapping[str, Any], jobs: Sequence[Mapping[str, Any]]
+    ) -> dict[str, Any] | None:
+        pipeline_id = pipeline.get("id")
+        sha = str(pipeline.get("sha") or "")
+        hung: list[CancelledJob] = []
+        notes: list[str] = []
+        for job in jobs:
+            if not isinstance(job, Mapping):
+                continue
+            if gitlab_check_bucket(str(job.get("status") or "")) != "cancel":
+                continue
+            classified = self._classify_cancelled_gitlab_job(
+                job, pipeline_id=pipeline_id, sha=sha, newer=False
+            )
+            if classified.kind != "time_limit":
+                continue
+            hung.append(classified)
+            trace = self.get_job_trace(classified.job_id) if classified.job_id else ""
+            notes.append(format_hung_job_note(classified, log_tail=tail_lines(trace, 120)))
+        if not hung:
+            return None
+        logs = "\n\n".join(notes)
+        if len(logs) > MAX_FAILED_LOG_CHARS:
+            logs = "... [truncated output] ...\n" + logs[-MAX_FAILED_LOG_CHARS:]
+        return {
+            "databaseId": pipeline_id,
+            "status": "completed",
+            "conclusion": "cancelled",
+            "headSha": sha,
+            "workflowName": "GitLab CI",
+            "url": str(pipeline.get("web_url") or pipeline.get("url") or ""),
+            "failed_logs": logs,
+            "billing_or_quota_failure": False,
+            "cancel_kind": "time_limit",
+            "hung_jobs": [j.to_dict() for j in hung],
+        }
+
     def fetch_latest_failed_ci_run(self, branch_name: str) -> dict[str, Any] | None:
         """Return failed GitLab CI pipeline details, cleaned job traces, and security findings."""
         encoded_branch = urllib.parse.quote(branch_name, safe="")
@@ -881,6 +1052,9 @@ class GitLabForge:
 
             pipeline_id = latest.get("id")
             jobs = self.get_pipeline_jobs(pipeline_id) if pipeline_id is not None else []
+            if status_raw.strip().lower() in _GITLAB_CANCELLED_STATUSES:
+                # A canceled pipeline is healed only when a job hit its time limit (D21).
+                return self._time_limit_pipeline_payload(latest, jobs)
             failed_traces: list[str] = []
             security_findings: list[SecurityFinding] = []
             saw_security_or_post_failure = False
